@@ -8,8 +8,11 @@ import time
 import psutil
 from contextlib import asynccontextmanager
 from pathlib import Path
+from urllib.parse import urlparse
 
 from typing import Any
+
+import httpx
 
 from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
@@ -148,12 +151,62 @@ async def lifespan(app: FastAPI):
             await state.broadcaster.broadcast(snap)
             await asyncio.sleep(1)
 
+    async def poll_configured_edge_nodes():
+        """Poll aktif ke /api/status pada GATE_*_EDGE_URL sebagai failover jika heartbeat inbound terblokir firewall."""
+        timeout = httpx.Timeout(connect=2.0, read=3.0, write=2.0, pool=2.0)
+        while True:
+            try:
+                _, cur_env = get_settings()
+                now = time.time()
+                for gid in ("A", "B"):
+                    configured_url = getattr(cur_env, f"gate_{gid.lower()}_edge_url", "").strip()
+                    if not configured_url:
+                        continue
+                    node = state.edge_nodes.get(gid)
+                    if node is None:
+                        continue
+                    # Jika heartbeat langsung dari RPi baru saja masuk (<12 dtk), tidak perlu polling ganda
+                    last_hb = node.get("last_heartbeat") or 0.0
+                    if (now - last_hb) <= 12.0:
+                        continue
+                    try:
+                        status_url = f"{configured_url.rstrip('/')}/api/status"
+                        async with httpx.AsyncClient(timeout=timeout) as client:
+                            resp = await client.get(status_url)
+                        if resp.status_code == 200:
+                            remote = resp.json()
+                            in_dict = remote.get("counts_in") if isinstance(remote.get("counts_in"), dict) else {}
+                            out_dict = remote.get("counts_out") if isinstance(remote.get("counts_out"), dict) else {}
+                            clean_in = {c: int(in_dict.get(c, 0)) for c in ("motor", "mobil", "bus", "truck")}
+                            clean_out = {c: int(out_dict.get(c, 0)) for c in ("motor", "mobil", "bus", "truck")}
+                            _process_edge_vehicle_deltas(gid, clean_in, clean_out)
+                            parsed = urlparse(configured_url)
+                            node.update({
+                                "status": "online",
+                                "last_seen": time.time(),
+                                "backend": remote.get("backend") or node.get("backend") or "Hailo-8L",
+                                "fps": round(float(remote.get("fps", 0.0)), 1),
+                                "camera_connected": remote.get("camera_connected"),
+                                "buffer_count": int(remote.get("buffer_count", 0)),
+                                "counts": {"in": sum(clean_in.values()), "out": sum(clean_out.values())},
+                                "counts_in": clean_in,
+                                "counts_out": clean_out,
+                                "ip": parsed.hostname or node.get("ip"),
+                            })
+                    except Exception:
+                        pass
+            except Exception as exc:
+                logger.debug("Edge status poller error: %s", exc)
+            await asyncio.sleep(3)
+
     task = asyncio.create_task(periodic_broadcast())
+    edge_poll_task = asyncio.create_task(poll_configured_edge_nodes())
 
     logger.info("Sitinjau Laut monitoring system started")
     yield
 
     task.cancel()
+    edge_poll_task.cancel()
     if state.detection_worker:
         state.detection_worker.stop()
     state.stream_registry.stop_all()
@@ -253,15 +306,30 @@ def _build_current_snapshot() -> dict:
         if _is_gate_edge(gid, env):
             edge_info = snap["edge_nodes"].get(gid, {})
             is_edge_online = edge_info.get("status") == "online"
+            edge_fps = float(edge_info.get("fps") or 0.0)
+            cam_ok = edge_info.get("camera_connected")
+            is_stream_live = is_edge_online and (
+                cam_ok if isinstance(cam_ok, bool) else (edge_fps > 0.0)
+            )
+            if is_stream_live:
+                stream_state = "live"
+                err_msg = None
+            elif is_edge_online:
+                stream_state = "reconnecting"
+                err_msg = f"Edge Node Gerbang {gid} online, tetapi kamera RTSP terputus (0.0 FPS)"
+            else:
+                stream_state = "offline"
+                err_msg = f"Edge Node Gerbang {gid} Offline"
+
             snap["streams"][gid] = {
                 "gate_id": gid,
-                "state": "live" if is_edge_online else "offline",
+                "state": stream_state,
                 "configured": True,
-                "fps": edge_info.get("fps", 0.0),
-                "is_live": is_edge_online,
+                "fps": edge_fps,
+                "is_live": is_stream_live,
                 "width": edge_info.get("frame_width", 2560),
                 "height": edge_info.get("frame_height", 1440),
-                "error_message": None if is_edge_online else f"Edge Node Gerbang {gid} Offline",
+                "error_message": err_msg,
             }
             edge_in = edge_info.get("counts_in", {"motor": 0, "mobil": 0, "bus": 0, "truck": 0})
             edge_out = edge_info.get("counts_out", {"motor": 0, "mobil": 0, "bus": 0, "truck": 0})
@@ -352,15 +420,14 @@ async def _mjpeg_generator(gate_id: str):
 async def _proxy_edge_stream(gate_id: str, endpoint: str = "/stream"):
     """Proxy streaming MJPEG langsung dari unit Edge Node (Raspberry Pi 5)."""
     gate_id = gate_id.upper()
-    import httpx
-    from src.config import get_settings
     _, env = get_settings()
+    stream_timeout = httpx.Timeout(connect=5.0, read=15.0, write=5.0, pool=5.0)
 
     while True:
         node_info = state.edge_nodes.get(gate_id, {})
         edge_status = get_edge_nodes_status().get(gate_id, {})
         is_online = edge_status.get("status") == "online"
-        configured_url = getattr(env, f"gate_{gate_id.lower()}_edge_url", "")
+        configured_url = getattr(env, f"gate_{gate_id.lower()}_edge_url", "").strip()
         edge_ip = configured_url or (
             f"http://{node_info.get('ip')}:8080" if node_info.get("ip") else ""
         )
@@ -369,7 +436,7 @@ async def _proxy_edge_stream(gate_id: str, endpoint: str = "/stream"):
             try:
                 clean_ep = endpoint if endpoint.startswith("/") else f"/{endpoint}"
                 stream_url = f"{edge_ip.rstrip('/')}{clean_ep}"
-                async with httpx.AsyncClient(timeout=5.0) as client:
+                async with httpx.AsyncClient(timeout=stream_timeout) as client:
                     async with client.stream("GET", stream_url) as resp:
                         if resp.status_code == 200:
                             async for chunk in resp.aiter_bytes():
@@ -377,8 +444,15 @@ async def _proxy_edge_stream(gate_id: str, endpoint: str = "/stream"):
                                 # Keep-alive node status selama frame berhasil diterima
                                 state.edge_nodes[gate_id]["last_seen"] = time.time()
                                 state.edge_nodes[gate_id]["status"] = "online"
-            except Exception:
-                pass
+                        elif resp.status_code == 404 and clean_ep != "/stream":
+                            async with client.stream("GET", f"{edge_ip.rstrip('/')}/stream") as resp_fb:
+                                if resp_fb.status_code == 200:
+                                    async for chunk in resp_fb.aiter_bytes():
+                                        yield chunk
+                                        state.edge_nodes[gate_id]["last_seen"] = time.time()
+                                        state.edge_nodes[gate_id]["status"] = "online"
+            except Exception as exc:
+                logger.warning("Proxy stream Edge Gerbang %s (%s) terputus: %s", gate_id, edge_ip, exc)
 
         await asyncio.sleep(0.5)
 
@@ -582,9 +656,11 @@ async def edge_heartbeat(payload: EdgeHeartbeatPayload, request: Request):
     _process_edge_vehicle_deltas(gid, clean_in, clean_out)
 
     if gid in state.edge_nodes:
+        now_ts = time.time()
         state.edge_nodes[gid].update({
             "status": "online",
-            "last_seen": time.time(),
+            "last_seen": now_ts,
+            "last_heartbeat": now_ts,
             "backend": payload.backend,
             "fps": round(payload.fps, 1),
             "buffer_count": payload.buffer_count,

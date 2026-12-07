@@ -235,12 +235,13 @@ async def _dev_mjpeg_generator(gate_id: str):
     is_edge = (gate_id in ("A", "B")) and state.is_gate_edge(gate_id, env)
 
     if is_edge:
+        stream_timeout = httpx.Timeout(connect=5.0, read=15.0, write=5.0, pool=5.0)
         while True:
             import time
             node_info = state.edge_nodes.get(gate_id, {})
             last = node_info.get("last_seen")
             is_recent = (last is not None) and ((time.time() - last) <= 120.0)
-            configured_url = getattr(env, f"gate_{gate_id.lower()}_edge_url", "")
+            configured_url = getattr(env, f"gate_{gate_id.lower()}_edge_url", "").strip()
             is_online = (node_info.get("status") == "online") or is_recent or bool(configured_url)
             edge_ip = configured_url or (
                 f"http://{node_info.get('ip')}:8080" if node_info.get("ip") else ""
@@ -249,7 +250,7 @@ async def _dev_mjpeg_generator(gate_id: str):
             if is_online and edge_ip:
                 try:
                     stream_url = f"{edge_ip.rstrip('/')}/stream/dev"
-                    async with httpx.AsyncClient(timeout=5.0) as client:
+                    async with httpx.AsyncClient(timeout=stream_timeout) as client:
                         async with client.stream("GET", stream_url) as resp:
                             if resp.status_code == 200:
                                 async for chunk in resp.aiter_bytes():

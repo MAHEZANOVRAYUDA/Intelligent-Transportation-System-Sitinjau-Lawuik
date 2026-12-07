@@ -39,11 +39,13 @@ logger = logging.getLogger("SitinjauEdge")
 class EdgeStreamHolder:
     """Buffer frame gambar JPEG (bersih & teranotasi) dan metadata performa NPU untuk web streaming."""
 
-    def __init__(self):
+    def __init__(self, stale_timeout_sec: float = 10.0):
         self._lock = threading.Lock()
         self._latest_jpeg: bytes | None = None
         self._clean_jpeg: bytes | None = None
         self._metadata: dict = {}
+        self._last_update: float = 0.0
+        self._stale_timeout_sec = stale_timeout_sec
 
     def update(self, annotated_jpeg: bytes, metadata: dict, clean_jpeg: bytes | None = None) -> None:
         with self._lock:
@@ -51,17 +53,40 @@ class EdgeStreamHolder:
             if clean_jpeg is not None:
                 self._clean_jpeg = clean_jpeg
             self._metadata = metadata
+            self._last_update = time.time()
+
+    def mark_disconnected(self, gate_id: str, backend: str, counts_in: dict, counts_out: dict, buffer_count: int) -> None:
+        """Bersihkan frame lama saat kamera RTSP terputus agar dashboard tidak menampilkan gambar beku."""
+        with self._lock:
+            self._latest_jpeg = None
+            self._clean_jpeg = None
+            self._last_update = 0.0
+            self._metadata = {
+                "gate": gate_id,
+                "backend": backend,
+                "fps": 0.0,
+                "camera_connected": False,
+                "counts_in": counts_in,
+                "counts_out": counts_out,
+                "buffer_count": buffer_count,
+            }
 
     def get_frame(self, mode: str = "clean") -> bytes | None:
         """Mengambil frame MJPEG: 'clean' (frame CCTV asli) atau 'dev' (frame dengan bounding box)."""
         with self._lock:
+            if self._last_update <= 0.0 or (time.time() - self._last_update) > self._stale_timeout_sec:
+                return None
             if mode == "dev":
                 return self._latest_jpeg or self._clean_jpeg
             return self._clean_jpeg or self._latest_jpeg
 
     def get_metadata(self) -> dict:
         with self._lock:
-            return self._metadata.copy()
+            meta = self._metadata.copy()
+            if meta and (self._last_update <= 0.0 or (time.time() - self._last_update) > self._stale_timeout_sec):
+                meta["fps"] = 0.0
+                meta["camera_connected"] = False
+            return meta
 
 
 class EdgeHTTPHandler(BaseHTTPRequestHandler):
@@ -441,10 +466,10 @@ class SitinjauEdgeRunner:
         signal.signal(signal.SIGTERM, _handler)
 
     def _open_capture(self) -> cv2.VideoCapture:
-        """Membuka koneksi RTSP dengan optimasi TCP transport, nobuffer, low-delay, dan peredaman log spam POC."""
+        """Membuka koneksi RTSP dengan optimasi TCP transport, timeout anti-hang, dan peredaman log spam POC."""
         if self.rtsp_url and self.rtsp_url.startswith("rtsp://"):
             os.environ["OPENCV_FFMPEG_CAPTURE_OPTIONS"] = (
-                "rtsp_transport;tcp|fflags;nobuffer|flags;low_delay|reorder_queue_size;5|max_delay;500000|analyzeduration;1000000|probesize;1000000"
+                "rtsp_transport;tcp|fflags;nobuffer|flags;low_delay|reorder_queue_size;5|max_delay;500000|analyzeduration;1000000|probesize;1000000|rw_timeout;10000000"
             )
             os.environ["OPENCV_LOG_LEVEL"] = "ERROR"
             os.environ["OPENCV_FFMPEG_LOGLEVEL"] = "8"
@@ -456,7 +481,21 @@ class SitinjauEdgeRunner:
         src = 0 if not self.rtsp_url else self.rtsp_url
         cap = cv2.VideoCapture(src, cv2.CAP_FFMPEG if isinstance(src, str) else cv2.CAP_ANY)
         cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+        cap.set(cv2.CAP_PROP_OPEN_TIMEOUT_MSEC, 10000)
+        cap.set(cv2.CAP_PROP_READ_TIMEOUT_MSEC, 10000)
         return cap
+
+    def _mark_stream_disconnected(self) -> None:
+        self.fps_meter = 0.0
+        self.frame_count = 0
+        if self.stream_holder:
+            self.stream_holder.mark_disconnected(
+                gate_id=self.gate_id,
+                backend=getattr(self.detector, "active_backend", self.backend),
+                counts_in=self.counter.state.total_in,
+                counts_out=self.counter.state.total_out,
+                buffer_count=self.buffer.count(),
+            )
 
     def _run_loop(self) -> None:
         reconnect_delay = 3.0
@@ -465,6 +504,7 @@ class SitinjauEdgeRunner:
             cap = self._open_capture()
 
             if not cap.isOpened():
+                self._mark_stream_disconnected()
                 logger.warning("Gagal koneksi kamera. Coba lagi dalam %.1f detik...", reconnect_delay)
                 time.sleep(reconnect_delay)
                 continue
@@ -563,6 +603,7 @@ class SitinjauEdgeRunner:
                                     "gate": self.gate_id,
                                     "backend": getattr(self.detector, "active_backend", self.backend),
                                     "fps": round(self.fps_meter, 1),
+                                    "camera_connected": True,
                                     "counts_in": self.counter.state.total_in,
                                     "counts_out": self.counter.state.total_out,
                                     "buffer_count": self.buffer.count(),
@@ -576,6 +617,7 @@ class SitinjauEdgeRunner:
                             break
 
             cap.release()
+            self._mark_stream_disconnected()
             if self.preview:
                 cv2.destroyAllWindows()
             if self.running:

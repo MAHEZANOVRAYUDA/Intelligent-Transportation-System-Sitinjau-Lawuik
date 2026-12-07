@@ -541,6 +541,7 @@
 <script>
   let currentGate = 'a';
   let isConfigured = false;
+  let isStreamLive = false;
   let retryTimer = null;
   let latestMonitoringData = null;
 
@@ -589,7 +590,11 @@
     const phTitle = document.getElementById("placeholder-title");
     
     if (retryTimer) clearTimeout(retryTimer);
-    if (img) img.style.display = "none";
+    isStreamLive = false;
+    if (img) {
+      img.style.display = "none";
+      img.removeAttribute("src");
+    }
     if (ph) ph.style.display = "flex";
     if (phTitle) phTitle.textContent = `Menghubungkan ke CCTV Gerbang ${gateId.toUpperCase()}... Mohon tunggu.`;
 
@@ -611,7 +616,11 @@
 
     if (!streamInfo || !streamInfo.configured) {
       isConfigured = false;
-      if (img) img.style.display = "none";
+      isStreamLive = false;
+      if (img) {
+        img.style.display = "none";
+        img.removeAttribute("src");
+      }
       if (ph) ph.style.display = "flex";
       if (phTitle) phTitle.textContent = `Kamera Gerbang ${gateIdUpper} Siaga / Cadangan`;
       if (statusText) statusText.textContent = `CCTV Gerbang ${gateIdUpper}: Mode Siaga / Cadangan`;
@@ -621,23 +630,35 @@
 
     isConfigured = true;
     if (streamInfo.is_live) {
+      isStreamLive = true;
       if (statusText) statusText.textContent = `CCTV Gerbang ${gateIdUpper}: Aktif (${(streamInfo.fps || 0).toFixed(1)} FPS)`;
       if (statusDot) statusDot.className = "status-bullet live";
       
-      const targetSrc = `/api/stream/${gateIdUpper}`;
-      if (img && !img.src.includes(targetSrc)) {
-        img.src = targetSrc;
+      const targetPrefix = `/api/stream/${gateIdUpper}`;
+      const currentSrcAttr = img ? (img.getAttribute("src") || "") : "";
+      if (img && !currentSrcAttr.startsWith(targetPrefix)) {
+        img.src = `${targetPrefix}?t=${Date.now()}`;
       }
       if (img) img.style.display = "block";
       if (ph) ph.style.display = "none";
     } else if (streamInfo.state === "connecting" || streamInfo.state === "reconnecting") {
+      isStreamLive = false;
+      if (img) {
+        img.style.display = "none";
+        img.removeAttribute("src");
+      }
       if (ph) ph.style.display = "flex";
-      if (phTitle) phTitle.textContent = `Menghubungkan ke CCTV Gerbang ${gateIdUpper}... Mohon tunggu.`;
-      if (statusText) statusText.textContent = `CCTV Gerbang ${gateIdUpper}: Menghubungkan...`;
+      if (phTitle) phTitle.textContent = streamInfo.error_message || `Menghubungkan ke CCTV Gerbang ${gateIdUpper}... Mohon tunggu.`;
+      if (statusText) statusText.textContent = streamInfo.error_message || `CCTV Gerbang ${gateIdUpper}: Menghubungkan...`;
       if (statusDot) statusDot.className = "status-bullet connecting";
     } else {
+      isStreamLive = false;
+      if (img) {
+        img.style.display = "none";
+        img.removeAttribute("src");
+      }
       if (ph) ph.style.display = "flex";
-      if (phTitle) phTitle.textContent = `Kamera Gerbang ${gateIdUpper} Tidak Aktif`;
+      if (phTitle) phTitle.textContent = streamInfo.error_message || `Kamera Gerbang ${gateIdUpper} Tidak Aktif`;
       if (statusText) statusText.textContent = `CCTV Gerbang ${gateIdUpper}: Terputus (Mencoba Ulang)`;
       if (statusDot) statusDot.className = "status-bullet offline";
     }
@@ -698,12 +719,9 @@
 
     if (img) {
       img.onload = () => {
+        if (!isStreamLive) return;
         img.style.display = "block";
         if (ph) ph.style.display = "none";
-        const statusDot = document.getElementById("status-dot");
-        const statusText = document.getElementById("status-text");
-        if (statusDot) statusDot.className = "status-bullet live";
-        if (statusText) statusText.textContent = `Streaming Video Aktif (Gerbang ${currentGate.toUpperCase()})`;
       };
 
       img.onerror = () => {

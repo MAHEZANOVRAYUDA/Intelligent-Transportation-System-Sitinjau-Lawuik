@@ -80,10 +80,10 @@ gates:
     direction: "A_to_B"
     # Garis virtual counting [x1, y1, x2, y2] — kalibrasi setelah kamera terpasang
     # Default untuk resolusi kamera Bardi (2560x1440 / 2304x1296) full-span
-    counting_line: [0, 854, 2559, 854]
+    counting_line: [0, 806, 2559, 815]
     entry_direction: down
     # Garis pemisah lajur (cyan) — kalibrasi dari /dev
-    lane_divider: [1091, 16, 1153, 1274]
+    lane_divider: [1249, 0, 1256, 1439]
     inbound_side: left
   B:
     name: "Gerbang B — Jembatan Timbang (Solok)"

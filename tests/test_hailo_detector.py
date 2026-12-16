@@ -83,3 +83,66 @@ def test_hailo_parse_empty_or_malformed():
     assert detector._parse_hailo_output({}, 1920, 1080) == []
     assert detector._parse_hailo_output(None, 1920, 1080) == []
     assert detector._parse_hailo_output({"out": []}, 1920, 1080) == []
+
+
+def test_hailo_parse_custom_classes_list_and_matrix():
+    """Menguji parsing model custom 4 kelas hasil fine-tuning (motor, mobil, bus, truck)."""
+    detector = HailoDetector(mock_mode=True, custom_classes=["motor", "mobil", "bus", "truck"])
+    orig_w, orig_h = 1920, 1080
+
+    # Format list 4 kelas
+    raw_list = [
+        np.array([[0.4, 0.1, 0.65, 0.2, 0.65]], dtype=np.float32),   # 0: motor
+        np.array([[0.2, 0.3, 0.5, 0.6, 0.90]], dtype=np.float32),    # 1: mobil
+        np.empty((0, 5), dtype=np.float32),                          # 2: bus
+        np.array([[0.15, 0.55, 0.65, 0.9, 0.85]], dtype=np.float32), # 3: truck
+    ]
+    dets = detector._parse_hailo_output({"custom_nms": raw_list}, orig_w, orig_h)
+    assert len(dets) == 3
+    assert {d["class_name"] for d in dets} == {"motor", "mobil", "truck"}
+
+    # Format matriks 2D [N, 6]
+    mat = np.array([
+        [0.2, 0.2, 0.6, 0.5, 0.88, 2.0],  # 2: bus
+    ], dtype=np.float32)
+    dets_mat = detector._parse_hailo_output({"out": mat}, orig_w, orig_h)
+    assert len(dets_mat) == 1
+    assert dets_mat[0]["class_name"] == "bus"
+
+
+def test_hailo_filters_tiny_noise_and_low_conf_motor():
+    """Menguji filter partikel noise dan ambang confidence motor (0.28) pada HailoDetector."""
+    detector = HailoDetector(mock_mode=True)
+    orig_w, orig_h = 1920, 1080
+
+    raw_outputs = [[] for _ in range(80)]
+    # Motor dengan confidence 0.20 (< 0.28) harus ditolak
+    raw_outputs[3] = np.array([
+        [0.4, 0.1, 0.6, 0.2, 0.20],
+        # Noise partikel sangat kecil (10x10 px) meski conf tinggi harus ditolak
+        [0.5, 0.5, 0.505, 0.505, 0.95],
+    ], dtype=np.float32)
+    # Mobil valid
+    raw_outputs[2] = np.array([
+        [0.3, 0.3, 0.55, 0.55, 0.72],
+    ], dtype=np.float32)
+
+    dets = detector._parse_hailo_output({"out": raw_outputs}, orig_w, orig_h)
+    assert len(dets) == 1
+    assert dets[0]["class_name"] == "mobil"
+
+
+def test_hailo_preprocess_converts_bgr_to_rgb():
+    """Memastikan frame OpenCV BGR dikonversi ke RGB saat color_format='rgb'."""
+    detector = HailoDetector(mock_mode=True, color_format="rgb")
+    bgr_frame = np.zeros((10, 10, 3), dtype=np.uint8)
+    bgr_frame[:, :] = [10, 20, 200]  # B=10, G=20, R=200
+
+    rgb_in = detector._preprocess_frame(bgr_frame)
+    assert rgb_in.shape == (1, 640, 640, 3)
+    assert rgb_in.dtype == np.uint8
+    assert tuple(rgb_in[0, 0, 0]) == (200, 20, 10)
+
+    detector_bgr = HailoDetector(mock_mode=True, color_format="bgr")
+    bgr_in = detector_bgr._preprocess_frame(bgr_frame)
+    assert tuple(bgr_in[0, 0, 0]) == (10, 20, 200)

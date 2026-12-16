@@ -46,6 +46,41 @@ def deduplicate_boxes(vehicles: list[dict], iou_threshold: float = 0.55) -> list
     return [v for v, ok in zip(vehicles, keep) if ok]
 
 
+def is_box_large_enough(bbox: list[int], frame_h: int, frame_w: int, kind: str = "vehicle") -> bool:
+    """Filter partikel noise / artefak kecil agar tidak dihitung sebagai kendaraan."""
+    x1, y1, x2, y2 = bbox
+    w = max(0, x2 - x1)
+    h = max(0, y2 - y1)
+    area = w * h
+    frame_area = max(1, frame_h * frame_w)
+    if w < 22 or h < 28 or area < 700:
+        return False
+    if kind == "motor":
+        return area >= 0.0012 * frame_area and h >= 0.045 * frame_h
+    return area >= 0.0010 * frame_area and h >= 0.035 * frame_h
+
+
+def refine_vehicle_class(local_name: str, bbox: list[int], frame_h: int, frame_w: int, conf: float) -> str:
+    """Koreksi kasar bus/truck yang terlalu kecil (biasanya mobil jauh)."""
+    if local_name not in ("bus", "truck"):
+        return local_name
+    x1, y1, x2, y2 = bbox
+    area = max(1, (x2 - x1) * (y2 - y1))
+    frac = area / max(1, frame_h * frame_w)
+    height_frac = max(1, y2 - y1) / max(1, frame_h)
+    if frac < 0.010 and height_frac < 0.14 and conf < 0.55:
+        return "mobil"
+    return local_name
+
+
+def passes_confidence_gate(local_name: str, score: float, base_confidence: float) -> bool:
+    """Terapkan gerbang confidence per kelas sesuai standar CONSTRAINTS.md."""
+    if score < base_confidence:
+        return False
+    min_class_conf = 0.28 if local_name == "motor" else 0.18
+    return score >= min_class_conf
+
+
 class BaseDetector(ABC):
     """Antarmuka dasar untuk semua backend detektor kendaraan."""
 

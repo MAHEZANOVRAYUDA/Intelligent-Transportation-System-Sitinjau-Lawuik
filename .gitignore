@@ -25,7 +25,7 @@ models/*.pt
 models/*.onnx
 models/*.tflite
 !models/.gitkeep
-!models/yolov8n.hef
+!models/*.hef
 
 # Data & Buffers
 data/frames/*

@@ -29,11 +29,18 @@ fi
 echo "[+] Menginstall dependensi edge ringan (requirements-edge.txt)..."
 "${VENV_PYTHON}" -m pip install -r "${REPO_DIR}/requirements-edge.txt"
 
-# 1. Pastikan izin akses fisik chip Hailo-8L
+# 1. Pastikan izin akses fisik chip Hailo-8L (seketika & permanen via udev rule)
 if [ -e "/dev/hailo0" ]; then
     echo "[+] Menyetel permission /dev/hailo0 agar dapat diakses user..."
     sudo chmod 666 /dev/hailo0 || true
 fi
+echo 'KERNEL=="hailo*", MODE="0666"' | sudo tee /etc/udev/rules.d/99-hailo.rules > /dev/null
+sudo udevadm control --reload-rules || true
+
+# Batasi ukuran log systemd journald agar microSD tidak penuh (maks 200 MB)
+sudo mkdir -p /etc/systemd/journald.conf.d
+printf "[Journal]\nSystemMaxUse=200M\n" | sudo tee /etc/systemd/journald.conf.d/sitinjau-size.conf > /dev/null
+sudo systemctl restart systemd-journald || true
 
 # 2. Generate file systemd service
 SERVICE_FILE="/etc/systemd/system/sitinjau-edge.service"

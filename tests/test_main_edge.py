@@ -202,3 +202,94 @@ def test_edge_delta_ingestion_and_snapshot_merge():
 
         # 3. volume smp/jam harus terhitung aktif
         assert snap_data["volume_q_smp_jam"] > 0
+
+
+def test_edge_runner_uses_settings_tracking_and_frame_skip(tmp_path):
+    """Memastikan SitinjauEdgeRunner membaca parameter tracking/detect_every_n dari settings.yaml dan menahan box saat frame skip."""
+    import numpy as np
+
+    runner = SitinjauEdgeRunner(
+        gate_id="A",
+        rtsp_url="rtsp://mock-camera:554/live",
+        server_url="http://mock-vps:8000",
+        dataset_interval_sec=30.0,
+        dataset_dir=tmp_path,
+    )
+    assert runner.tracker.association == "quadratic"
+    assert runner.tracker.lambda_consistency == pytest.approx(5.0)
+    assert runner.tracker.max_distance == 280
+    assert runner.detect_every_n >= 1
+    assert runner.dataset_capture.enabled is True
+
+    frame = np.zeros((720, 1280, 3), dtype=np.uint8)
+    fake_det = [{"bbox": [100, 100, 220, 220], "confidence": 0.9, "class_name": "mobil", "class_coco": "car"}]
+    runner.detect_every_n = 2
+
+    with patch.object(runner.detector, "detect", return_value=fake_det) as mock_detect:
+        # Frame 1 (ganjil) -> inferensi berjalan
+        dets1, tracks1 = runner._process_frame(frame, frame_idx=1)
+        assert mock_detect.call_count == 1
+        assert len(dets1) == 1
+        assert runner.frame_width == 1280
+        assert runner.frame_height == 720
+
+        # Frame 2 (genap) -> frame skip menahan deteksi/track terakhir tanpa memanggil YOLO lagi
+        dets2, tracks2 = runner._process_frame(frame, frame_idx=2)
+        assert mock_detect.call_count == 1
+        assert len(dets2) == 1
+        assert len(tracks2) == len(tracks1)
+
+
+def test_edge_http_snapshot_endpoint():
+    """Menguji endpoint GET /api/snapshot pada EdgeHTTPHandler."""
+    import threading
+    from http.server import ThreadingHTTPServer
+    import urllib.request
+    from main_edge import EdgeHTTPHandler, EdgeStreamHolder
+
+    holder = EdgeStreamHolder()
+    clean_bytes = b"\xff\xd8\xff\xe0clean_snapshot_bytes"
+    holder.update(annotated_jpeg=b"\xff\xd8\xff\xe0dev", metadata={"gate": "A"}, clean_jpeg=clean_bytes)
+
+    EdgeHTTPHandler.stream_holder = holder
+    server = ThreadingHTTPServer(("127.0.0.1", 0), EdgeHTTPHandler)
+    port = server.server_address[1]
+    t = threading.Thread(target=server.serve_forever, daemon=True)
+    t.start()
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/snapshot", timeout=2.0) as resp:
+            assert resp.status == 200
+            assert resp.headers.get("Content-Type") == "image/jpeg"
+            assert resp.read() == clean_bytes
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_dual_gate_mode_enabled_when_gate_b_edge_active(monkeypatch):
+    """Memastikan occupancy_manager mengaktifkan dual-gate mode saat Gerbang B memakai Edge Node meski GATE_B_RTSP_URL kosong."""
+    from fastapi.testclient import TestClient
+    from src.api import state
+    from src.api.main import app
+    from src.config import get_settings
+
+    raw, env = get_settings()
+    monkeypatch.setattr(env, "gate_b_rtsp_url", "")
+    monkeypatch.setattr(env, "gate_b_mode", "edge")
+    state.occupancy_manager.set_dual_gate_mode(False)
+
+    with TestClient(app) as client:
+        assert state.occupancy_manager._dual_gate_mode is True
+        state.occupancy_manager.set_dual_gate_mode(False)
+        resp = client.post(
+            "/api/edge/heartbeat",
+            json={
+                "gate_id": "B",
+                "backend": "hailo",
+                "fps": 26.0,
+                "counts_in": {"motor": 0, "mobil": 1, "bus": 0, "truck": 0},
+                "counts_out": {"motor": 0, "mobil": 0, "bus": 0, "truck": 0},
+            },
+        )
+        assert resp.status_code == 200
+        assert state.occupancy_manager._dual_gate_mode is True

@@ -5,10 +5,17 @@ from __future__ import annotations
 import logging
 import pathlib
 from typing import Any
+import cv2
 import numpy as np
 
-from src.config import ROOT_DIR, get_coco_to_local_map, get_detection_config
-from src.detection.base import BaseDetector, calculate_iou, deduplicate_boxes
+from src.config import ROOT_DIR, get_coco_to_local_map, get_detection_config, get_settings
+from src.detection.base import (
+    BaseDetector,
+    deduplicate_boxes,
+    is_box_large_enough,
+    passes_confidence_gate,
+    refine_vehicle_class,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -21,13 +28,24 @@ class HailoDetector(BaseDetector):
     serta mode simulasi aman saat dijalankan di workstation laptop tanpa chip fisik.
     """
 
-    def __init__(self, hef_path: str | pathlib.Path | None = None, mock_mode: bool = False):
+    def __init__(
+        self,
+        hef_path: str | pathlib.Path | None = None,
+        mock_mode: bool = False,
+        custom_classes: list[str] | None = None,
+        color_format: str | None = None,
+    ):
         self._cfg = get_detection_config()
+        _, env = get_settings()
         self._coco_map = get_coco_to_local_map()
         self._mock_mode = mock_mode
+        self._custom_classes = custom_classes if custom_classes is not None else self._cfg.hailo_classes
+        self._color_format = (color_format or getattr(self._cfg, "hailo_color_format", "rgb")).lower()
 
         if hef_path is None:
-            self.hef_path = ROOT_DIR / "models" / "yolov8n.hef"
+            hef_rel = getattr(env, "hailo_hef_path", "") or getattr(self._cfg, "hef_path", "models/yolov8n.hef")
+            resolved = pathlib.Path(hef_rel)
+            self.hef_path = resolved if resolved.is_absolute() else (ROOT_DIR / resolved)
         else:
             self.hef_path = pathlib.Path(hef_path)
 
@@ -193,6 +211,13 @@ class HailoDetector(BaseDetector):
     def is_mock(self) -> bool:
         return self._mock_mode
 
+    def _preprocess_frame(self, frame: np.ndarray) -> np.ndarray:
+        """Resize frame ke 640x640 dan sesuaikan urutan channel warna (RGB/BGR) untuk Hailo NPU."""
+        resized = cv2.resize(frame, (640, 640))
+        if self._color_format == "rgb":
+            resized = cv2.cvtColor(resized, cv2.COLOR_BGR2RGB)
+        return np.expand_dims(resized, axis=0)
+
     def detect(self, frame: np.ndarray) -> list[dict]:
         """
         Menjalankan inferensi pada NPU Hailo-8L dan mengembalikan deteksi berstandar.
@@ -207,12 +232,8 @@ class HailoDetector(BaseDetector):
             return []
 
         try:
-            import cv2
-            from hailo_platform import InferVStreams  # type: ignore
-
             # Preprocessing: resize ke 640x640 sesuai bentuk input model
-            input_frame = cv2.resize(frame, (640, 640))
-            input_frame = np.expand_dims(input_frame, axis=0)
+            input_frame = self._preprocess_frame(frame)
 
             # Eksekusi inferensi via persistent PCIe NPU stream pipeline
             if self._infer_pipeline is None or self._activation is None:
@@ -247,6 +268,57 @@ class HailoDetector(BaseDetector):
                 self._activation = None
             return []
 
+    def _resolve_class_names(self, cls_id: int) -> tuple[str, str] | None:
+        """Petakan class ID Hailo (COCO 80 atau custom fine-tuned) ke (coco_name, local_name)."""
+        if self._custom_classes:
+            if 0 <= cls_id < len(self._custom_classes):
+                local_name = self._custom_classes[cls_id].lower()
+                return local_name, local_name
+            return None
+        if cls_id in self.COCO_TWO_WHEEL_IDS:
+            coco_name = self.COCO_TWO_WHEEL_IDS[cls_id]
+            return coco_name, self._coco_map.get("motorcycle", self._coco_map.get(coco_name, "motor"))
+        if cls_id in self.COCO_VEHICLE_IDS:
+            coco_name = self.COCO_VEHICLE_IDS[cls_id]
+            return coco_name, self._coco_map.get(coco_name, coco_name)
+        return None
+
+    def _build_detection(
+        self,
+        ymin: float,
+        xmin: float,
+        ymax: float,
+        xmax: float,
+        score: float,
+        cls_id: int,
+        orig_w: int,
+        orig_h: int,
+    ) -> dict | None:
+        names = self._resolve_class_names(cls_id)
+        if names is None:
+            return None
+        coco_name, local_name = names
+        if not passes_confidence_gate(local_name, score, self._cfg.confidence):
+            return None
+
+        x1 = max(0, int(round(xmin * orig_w)))
+        y1 = max(0, int(round(ymin * orig_h)))
+        x2 = min(orig_w, int(round(xmax * orig_w)))
+        y2 = min(orig_h, int(round(ymax * orig_h)))
+        bbox = [x1, y1, x2, y2]
+
+        kind = "motor" if local_name == "motor" else "vehicle"
+        if not is_box_large_enough(bbox, orig_h, orig_w, kind=kind):
+            return None
+
+        refined = refine_vehicle_class(local_name, bbox, orig_h, orig_w, score)
+        return {
+            "bbox": bbox,
+            "confidence": score,
+            "class_coco": coco_name,
+            "class_name": refined,
+        }
+
     def _parse_hailo_output(self, raw_outputs: Any, orig_w: int, orig_h: int) -> list[dict]:
         """Mengekstrak bounding box, skor, dan kelas dari output tensor Hailo (polimorfik)."""
         detections: list[dict] = []
@@ -254,6 +326,7 @@ class HailoDetector(BaseDetector):
             return []
 
         tensors = list(raw_outputs.values()) if isinstance(raw_outputs, dict) else [raw_outputs]
+        expected_class_lens = (len(self._custom_classes),) if self._custom_classes else (80, 85)
 
         for item in tensors:
             if item is None:
@@ -266,82 +339,36 @@ class HailoDetector(BaseDetector):
             elif isinstance(unwrapped, np.ndarray) and unwrapped.ndim >= 3 and unwrapped.shape[0] == 1:
                 unwrapped = unwrapped[0]
 
-            # KASUS 1: Struktur per-kelas (80 kelas COCO) - List of detections atau ndarray dengan len 80/85
-            if (isinstance(unwrapped, (list, tuple)) or isinstance(unwrapped, np.ndarray)) and len(unwrapped) in (80, 85):
+            # KASUS 1: Struktur per-kelas (80 kelas COCO atau custom classes)
+            if (isinstance(unwrapped, (list, tuple)) or isinstance(unwrapped, np.ndarray)) and len(unwrapped) in expected_class_lens:
                 for cls_id, class_dets in enumerate(unwrapped):
-                    if cls_id not in self.COCO_VEHICLE_IDS and cls_id not in self.COCO_TWO_WHEEL_IDS:
-                        continue
                     if class_dets is None or len(class_dets) == 0:
                         continue
-
-                    coco_name = "motorcycle" if cls_id in self.COCO_TWO_WHEEL_IDS else self.COCO_VEHICLE_IDS.get(cls_id, "car")
-                    local_name = self._coco_map.get(coco_name, coco_name)
-
-                    # Pastikan bentuk iterable 2D: jika (5,), bungkus jadi [(5,)]
-                    dets_list = class_dets
-                    if isinstance(class_dets, np.ndarray) and class_dets.ndim == 1:
-                        dets_list = [class_dets]
-
+                    dets_list = [class_dets] if (isinstance(class_dets, np.ndarray) and class_dets.ndim == 1) else class_dets
                     for det in dets_list:
                         if len(det) < 5:
                             continue
-                        ymin, xmin, ymax, xmax, score = float(det[0]), float(det[1]), float(det[2]), float(det[3]), float(det[4])
-                        if score < self._cfg.confidence:
-                            continue
-
-                        x1 = int(round(xmin * orig_w))
-                        y1 = int(round(ymin * orig_h))
-                        x2 = int(round(xmax * orig_w))
-                        y2 = int(round(ymax * orig_h))
-
-                        w = max(0, x2 - x1)
-                        h = max(0, y2 - y1)
-                        if w < 20 or h < 20 or (w * h) < 500:
-                            continue
-
-                        bbox = [max(0, x1), max(0, y1), min(orig_w, x2), min(orig_h, y2)]
-                        detections.append({
-                            "bbox": bbox,
-                            "confidence": score,
-                            "class_coco": coco_name,
-                            "class_name": local_name,
-                        })
+                        built = self._build_detection(
+                            float(det[0]), float(det[1]), float(det[2]), float(det[3]), float(det[4]),
+                            cls_id, orig_w, orig_h,
+                        )
+                        if built is not None:
+                            detections.append(built)
                 continue
 
             # KASUS 2: Matriks 2D [N, 6] dengan kolom [ymin, xmin, ymax, xmax, score, cls_id]
             if isinstance(unwrapped, np.ndarray):
-                data = np.squeeze(unwrapped)
+                data = unwrapped if (unwrapped.ndim == 2 and unwrapped.shape[1] >= 6) else np.squeeze(unwrapped)
+                if data.ndim == 1 and data.shape[0] >= 6:
+                    data = data.reshape(1, -1)
                 if data.ndim == 2 and data.shape[1] >= 6:
                     for row in data:
-                        ymin, xmin, ymax, xmax, score, cls_id = row[:6]
-                        cls_id = int(cls_id)
-                        score = float(score)
-
-                        if score < self._cfg.confidence:
-                            continue
-                        if cls_id not in self.COCO_VEHICLE_IDS and cls_id not in self.COCO_TWO_WHEEL_IDS:
-                            continue
-
-                        x1 = int(round(xmin * orig_w))
-                        y1 = int(round(ymin * orig_h))
-                        x2 = int(round(xmax * orig_w))
-                        y2 = int(round(ymax * orig_h))
-
-                        w = max(0, x2 - x1)
-                        h = max(0, y2 - y1)
-                        if w < 20 or h < 20 or (w * h) < 500:
-                            continue
-
-                        bbox = [max(0, x1), max(0, y1), min(orig_w, x2), min(orig_h, y2)]
-                        coco_name = "motorcycle" if cls_id in self.COCO_TWO_WHEEL_IDS else self.COCO_VEHICLE_IDS.get(cls_id, "car")
-                        local_name = self._coco_map.get(coco_name, coco_name)
-
-                        detections.append({
-                            "bbox": bbox,
-                            "confidence": score,
-                            "class_coco": coco_name,
-                            "class_name": local_name,
-                        })
+                        built = self._build_detection(
+                            float(row[0]), float(row[1]), float(row[2]), float(row[3]),
+                            float(row[4]), int(row[5]), orig_w, orig_h,
+                        )
+                        if built is not None:
+                            detections.append(built)
 
         return deduplicate_boxes(detections)
 

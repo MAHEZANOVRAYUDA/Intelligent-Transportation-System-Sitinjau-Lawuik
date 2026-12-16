@@ -144,6 +144,8 @@ async def lifespan(app: FastAPI):
         on_debug_update=_on_debug_update,
     )
     state.detection_worker.start()
+    is_dual_gate = bool(env.gate_b_rtsp_url) or _is_gate_edge("B", env)
+    state.occupancy_manager.set_dual_gate_mode(is_dual_gate)
 
     async def periodic_broadcast():
         while True:
@@ -654,6 +656,8 @@ async def edge_heartbeat(payload: EdgeHeartbeatPayload, request: Request):
 
     # Jalankan delta processing untuk mencatat kendaraan baru secara realtime
     _process_edge_vehicle_deltas(gid, clean_in, clean_out)
+    if gid == "B":
+        state.occupancy_manager.set_dual_gate_mode(True)
 
     if gid in state.edge_nodes:
         now_ts = time.time()

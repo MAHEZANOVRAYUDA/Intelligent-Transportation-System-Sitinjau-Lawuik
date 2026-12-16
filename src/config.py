@@ -147,6 +147,9 @@ class TransitConfig(BaseModel):
 
 class DetectionConfig(BaseModel):
     model_path: str = "models/yolov8n.pt"
+    hef_path: str = "models/yolov8n.hef"
+    hailo_color_format: str = "rgb"
+    hailo_classes: list[str] | None = None
     confidence: float = 0.45
     iou: float = 0.5
     imgsz: int = 640
@@ -168,6 +171,12 @@ class AppSettings(BaseSettings):
     detection_enabled: bool = True
     detection_confidence: float = 0.45
     detection_device: str = "cpu"
+    hailo_hef_path: str = ""
+    dataset_capture_interval_sec: float = 0.0
+    dataset_capture_max_mb: float = 4096.0
+    dataset_capture_hard_examples: bool = False
+    edge_stream_max_fps: float = 15.0
+    edge_stream_jpeg_quality: int = 75
 
     model_config = {"env_file": ".env", "extra": "ignore"}
 

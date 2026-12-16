@@ -3,12 +3,19 @@
 from __future__ import annotations
 
 import logging
+import pathlib
 
 import numpy as np
 
-from src.config import ROOT_DIR, get_coco_to_local_map, get_detection_config
+from src.config import ROOT_DIR, get_coco_to_local_map, get_detection_config, get_settings
 
-from src.detection.base import BaseDetector, calculate_iou, deduplicate_boxes
+from src.detection.base import (
+    BaseDetector,
+    calculate_iou,
+    deduplicate_boxes,
+    is_box_large_enough,
+    refine_vehicle_class,
+)
 from src.detection.hailo_detector import HailoDetector
 
 logger = logging.getLogger(__name__)
@@ -32,7 +39,11 @@ class VehicleDetector(BaseDetector):
 
     def load(self) -> bool:
         # Jika diminta hailo, atau auto dan model hef tersedia
-        hef_path = ROOT_DIR / "models" / "yolov8n.hef"
+        _, env = get_settings()
+        hef_rel = getattr(env, "hailo_hef_path", "") or self._cfg.hef_path
+        hef_path = pathlib.Path(hef_rel)
+        if not hef_path.is_absolute():
+            hef_path = ROOT_DIR / hef_path
         if self._backend == "hailo" or (self._backend == "auto" and hef_path.exists()):
             try:
                 self._hailo_detector = HailoDetector(hef_path=hef_path)
@@ -117,16 +128,7 @@ class VehicleDetector(BaseDetector):
 
     @staticmethod
     def _box_large_enough(bbox: list[int], frame_h: int, frame_w: int, kind: str = "vehicle") -> bool:
-        x1, y1, x2, y2 = bbox
-        w = max(0, x2 - x1)
-        h = max(0, y2 - y1)
-        area = w * h
-        frame_area = max(1, frame_h * frame_w)
-        if w < 22 or h < 28 or area < 700:
-            return False
-        if kind == "motor":
-            return area >= 0.0012 * frame_area and h >= 0.045 * frame_h
-        return area >= 0.0010 * frame_area and h >= 0.035 * frame_h
+        return is_box_large_enough(bbox, frame_h, frame_w, kind=kind)
 
     def detect(self, frame: np.ndarray) -> list[dict]:
         """
@@ -232,15 +234,7 @@ class VehicleDetector(BaseDetector):
     @staticmethod
     def _refine_class(local_name: str, bbox: list[int], frame_h: int, frame_w: int, conf: float) -> str:
         """Koreksi kasar bus/truck yang terlalu kecil (biasanya mobil jauh)."""
-        if local_name not in ("bus", "truck"):
-            return local_name
-        x1, y1, x2, y2 = bbox
-        area = max(1, (x2 - x1) * (y2 - y1))
-        frac = area / max(1, frame_h * frame_w)
-        height_frac = max(1, y2 - y1) / max(1, frame_h)
-        if frac < 0.010 and height_frac < 0.14 and conf < 0.55:
-            return "mobil"
-        return local_name
+        return refine_vehicle_class(local_name, bbox, frame_h, frame_w, conf)
 
     def _dedupe_boxes(self, vehicles: list[dict]) -> list[dict]:
         """Satu objek fisik: pertahankan confidence tertinggi jika overlap besar."""

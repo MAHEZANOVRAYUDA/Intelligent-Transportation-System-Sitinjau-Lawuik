@@ -232,6 +232,8 @@ class HailoDetector(BaseDetector):
             return []
 
         try:
+            from hailo_platform import InferVStreams  # type: ignore
+
             # Preprocessing: resize ke 640x640 sesuai bentuk input model
             input_frame = self._preprocess_frame(frame)
 

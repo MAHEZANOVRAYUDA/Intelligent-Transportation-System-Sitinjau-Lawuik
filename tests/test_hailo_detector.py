@@ -146,3 +146,33 @@ def test_hailo_preprocess_converts_bgr_to_rgb():
     detector_bgr = HailoDetector(mock_mode=True, color_format="bgr")
     bgr_in = detector_bgr._preprocess_frame(bgr_frame)
     assert tuple(bgr_in[0, 0, 0]) == (10, 20, 200)
+
+
+def test_hailo_detect_end_to_end_with_mocked_hailo_platform():
+    """Memastikan detect() mengimpor InferVStreams dan mengeksekusi pipeline tanpa NameError."""
+    from unittest.mock import MagicMock, patch
+    from src.config import ROOT_DIR
+
+    detector = HailoDetector(hef_path=ROOT_DIR / "models" / "yolov8n.hef", mock_mode=False)
+
+    mock_hp = MagicMock()
+    mock_vdevice = MagicMock()
+    mock_network_group = MagicMock()
+    mock_vdevice.configure.return_value = [mock_network_group]
+    mock_hp.VDevice.return_value = mock_vdevice
+
+    raw_outputs = [[] for _ in range(80)]
+    raw_outputs[2] = np.array([[0.3, 0.3, 0.6, 0.6, 0.85]], dtype=np.float32)
+
+    mock_pipeline = MagicMock()
+    mock_pipeline.__enter__.return_value = mock_pipeline
+    mock_pipeline.infer.return_value = {"out": raw_outputs}
+    mock_hp.InferVStreams.return_value = mock_pipeline
+
+    with patch.dict("sys.modules", {"hailo_platform": mock_hp}):
+        assert detector.load() is True
+        frame = np.zeros((1440, 2560, 3), dtype=np.uint8)
+        dets = detector.detect(frame)
+
+    assert len(dets) == 1
+    assert dets[0]["class_name"] == "mobil"

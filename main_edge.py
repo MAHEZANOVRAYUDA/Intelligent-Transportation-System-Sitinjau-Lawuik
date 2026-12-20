@@ -42,23 +42,48 @@ class EdgeStreamHolder:
 
     def __init__(self, stale_timeout_sec: float = 10.0):
         self._lock = threading.Lock()
+        self._cond = threading.Condition(self._lock)
         self._latest_jpeg: bytes | None = None
         self._clean_jpeg: bytes | None = None
         self._metadata: dict = {}
         self._last_update: float = 0.0
+        self._seq: int = 0
+        self._clean_viewers: int = 0
+        self._dev_viewers: int = 0
         self._stale_timeout_sec = stale_timeout_sec
 
-    def update(self, annotated_jpeg: bytes, metadata: dict, clean_jpeg: bytes | None = None) -> None:
+    def register_viewer(self, mode: str = "clean") -> None:
         with self._lock:
-            self._latest_jpeg = annotated_jpeg
+            if mode == "dev":
+                self._dev_viewers += 1
+            else:
+                self._clean_viewers += 1
+
+    def unregister_viewer(self, mode: str = "clean") -> None:
+        with self._lock:
+            if mode == "dev":
+                self._dev_viewers = max(0, self._dev_viewers - 1)
+            else:
+                self._clean_viewers = max(0, self._clean_viewers - 1)
+
+    def has_viewer(self, mode: str = "clean") -> bool:
+        with self._lock:
+            return (self._dev_viewers > 0) if mode == "dev" else (self._clean_viewers > 0)
+
+    def update(self, annotated_jpeg: bytes | None, metadata: dict, clean_jpeg: bytes | None = None) -> None:
+        with self._cond:
+            if annotated_jpeg is not None:
+                self._latest_jpeg = annotated_jpeg
             if clean_jpeg is not None:
                 self._clean_jpeg = clean_jpeg
             self._metadata = metadata
             self._last_update = time.time()
+            self._seq += 1
+            self._cond.notify_all()
 
     def mark_disconnected(self, gate_id: str, backend: str, counts_in: dict, counts_out: dict, buffer_count: int) -> None:
         """Bersihkan frame lama saat kamera RTSP terputus agar dashboard tidak menampilkan gambar beku."""
-        with self._lock:
+        with self._cond:
             self._latest_jpeg = None
             self._clean_jpeg = None
             self._last_update = 0.0
@@ -71,6 +96,7 @@ class EdgeStreamHolder:
                 "counts_out": counts_out,
                 "buffer_count": buffer_count,
             }
+            self._cond.notify_all()
 
     def get_frame(self, mode: str = "clean") -> bytes | None:
         """Mengambil frame MJPEG: 'clean' (frame CCTV asli) atau 'dev' (frame dengan bounding box)."""
@@ -80,6 +106,23 @@ class EdgeStreamHolder:
             if mode == "dev":
                 return self._latest_jpeg or self._clean_jpeg
             return self._clean_jpeg or self._latest_jpeg
+
+    def wait_for_frame(
+        self,
+        mode: str = "clean",
+        last_seq: int = -1,
+        timeout: float = 0.5,
+    ) -> tuple[bytes | None, int]:
+        """Menunggu frame baru agar client MJPEG tidak menerima frame duplikat."""
+        with self._cond:
+            if self._seq == last_seq:
+                self._cond.wait(timeout=timeout)
+            if self._last_update <= 0.0 or (time.time() - self._last_update) > self._stale_timeout_sec:
+                return None, self._seq
+            if self._seq == last_seq:
+                return None, self._seq
+            frame = (self._latest_jpeg or self._clean_jpeg) if mode == "dev" else (self._clean_jpeg or self._latest_jpeg)
+            return frame, self._seq
 
     def get_metadata(self) -> dict:
         with self._lock:
@@ -293,17 +336,41 @@ class EdgeHTTPHandler(BaseHTTPRequestHandler):
             stream_mode = "dev" if "/stream/dev" in self.path else "clean"
             self.send_response(200)
             self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
-            self.send_header("Cache-Control", "no-cache, private")
+            self.send_header("Cache-Control", "no-cache, no-store, must-revalidate")
             self.send_header("Pragma", "no-cache")
+            self.send_header("X-Accel-Buffering", "no")
             self.end_headers()
+            holder = self.stream_holder
+            if holder:
+                holder.register_viewer(stream_mode)
             try:
+                last_seq = -1
+                last_sent = 0.0
                 while True:
-                    frame = self.stream_holder.get_frame(mode=stream_mode) if self.stream_holder else None
-                    if frame:
-                        self.wfile.write(b"--frame\r\nContent-Type: image/jpeg\r\n\r\n" + frame + b"\r\n")
-                    time.sleep(self.stream_interval_sec)
-            except (BrokenPipeError, ConnectionResetError):
+                    if not holder:
+                        time.sleep(self.stream_interval_sec)
+                        continue
+                    frame, seq = holder.wait_for_frame(mode=stream_mode, last_seq=last_seq, timeout=0.5)
+                    if frame is None:
+                        continue
+                    now_ts = time.monotonic()
+                    elapsed = now_ts - last_sent
+                    if last_sent > 0.0 and elapsed < self.stream_interval_sec:
+                        time.sleep(self.stream_interval_sec - elapsed)
+                    last_seq = seq
+                    last_sent = time.monotonic()
+                    header = (
+                        b"--frame\r\n"
+                        b"Content-Type: image/jpeg\r\n"
+                        b"Content-Length: " + str(len(frame)).encode("ascii") + b"\r\n\r\n"
+                    )
+                    self.wfile.write(header + frame + b"\r\n")
+                    self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError, OSError):
                 pass
+            finally:
+                if holder:
+                    holder.unregister_viewer(stream_mode)
         else:
             self.send_response(404)
             self.end_headers()
@@ -677,40 +744,59 @@ class SitinjauEdgeRunner:
                         draw_lines=False,
                     )
                     if self.stream_holder:
-                        # 1. Bersiap encode frame bersih CCTV asli (tanpa bounding box) untuk dashboard
-                        clean_frame = frame
-                        sh, sw = clean_frame.shape[:2]
-                        max_w = 1280
-                        if sw > max_w:
-                            scale = max_w / sw
-                            clean_frame = cv2.resize(clean_frame, (max_w, int(sh * scale)), interpolation=cv2.INTER_AREA)
-                        ret_clean, clean_bytes = cv2.imencode(
-                            ".jpg", clean_frame, [int(cv2.IMWRITE_JPEG_QUALITY), self.stream_jpeg_quality]
+                        # Encode JPEG secara on-demand: hemat CPU & cegah stutter saat hanya 1 halaman aktif
+                        want_clean = self.stream_holder.has_viewer("clean")
+                        want_dev = self.stream_holder.has_viewer("dev")
+                        now_enc = time.monotonic()
+                        need_snapshot_fallback = (
+                            not want_clean
+                            and not want_dev
+                            and (now_enc - getattr(self, "_last_snapshot_encode_ts", 0.0)) >= 1.0
                         )
 
-                        # 2. Encode frame beranotasi AI untuk dev mode
-                        stream_frame = annotated
-                        if sw > max_w:
-                            scale = max_w / sw
-                            stream_frame = cv2.resize(stream_frame, (max_w, int(sh * scale)), interpolation=cv2.INTER_AREA)
-                        ret_enc, dev_bytes = cv2.imencode(
-                            ".jpg", stream_frame, [int(cv2.IMWRITE_JPEG_QUALITY), self.stream_jpeg_quality]
-                        )
+                        sh, sw = frame.shape[:2]
+                        max_w = 960
+                        jpeg_params = [int(cv2.IMWRITE_JPEG_QUALITY), self.stream_jpeg_quality]
 
-                        if ret_enc:
-                            self.stream_holder.update(
-                                annotated_jpeg=dev_bytes.tobytes(),
-                                metadata={
-                                    "gate": self.gate_id,
-                                    "backend": getattr(self.detector, "active_backend", self.backend),
-                                    "fps": round(self.fps_meter, 1),
-                                    "camera_connected": True,
-                                    "counts_in": self.counter.state.total_in,
-                                    "counts_out": self.counter.state.total_out,
-                                    "buffer_count": self.buffer.count(),
-                                },
-                                clean_jpeg=clean_bytes.tobytes() if ret_clean else None,
-                            )
+                        clean_payload: bytes | None = None
+                        if want_clean or need_snapshot_fallback:
+                            clean_frame = frame
+                            if sw > max_w:
+                                scale = max_w / sw
+                                clean_frame = cv2.resize(
+                                    clean_frame, (max_w, int(sh * scale)), interpolation=cv2.INTER_LINEAR
+                                )
+                            ret_clean, clean_bytes = cv2.imencode(".jpg", clean_frame, jpeg_params)
+                            if ret_clean:
+                                clean_payload = clean_bytes.tobytes()
+                                if need_snapshot_fallback:
+                                    self._last_snapshot_encode_ts = now_enc
+
+                        dev_payload: bytes | None = None
+                        if want_dev:
+                            stream_frame = annotated
+                            if sw > max_w:
+                                scale = max_w / sw
+                                stream_frame = cv2.resize(
+                                    stream_frame, (max_w, int(sh * scale)), interpolation=cv2.INTER_LINEAR
+                                )
+                            ret_enc, dev_bytes = cv2.imencode(".jpg", stream_frame, jpeg_params)
+                            if ret_enc:
+                                dev_payload = dev_bytes.tobytes()
+
+                        self.stream_holder.update(
+                            annotated_jpeg=dev_payload,
+                            metadata={
+                                "gate": self.gate_id,
+                                "backend": getattr(self.detector, "active_backend", self.backend),
+                                "fps": round(self.fps_meter, 1),
+                                "camera_connected": True,
+                                "counts_in": self.counter.state.total_in,
+                                "counts_out": self.counter.state.total_out,
+                                "buffer_count": self.buffer.count(),
+                            },
+                            clean_jpeg=clean_payload,
+                        )
                     if self.preview:
                         cv2.imshow("Sitinjau Laut - Edge Preview", annotated)
                         if cv2.waitKey(1) & 0xFF == ord("q"):

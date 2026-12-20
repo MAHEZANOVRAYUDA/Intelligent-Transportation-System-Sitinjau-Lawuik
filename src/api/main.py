@@ -441,7 +441,7 @@ async def _proxy_edge_stream(gate_id: str, endpoint: str = "/stream"):
                 async with httpx.AsyncClient(timeout=stream_timeout) as client:
                     async with client.stream("GET", stream_url) as resp:
                         if resp.status_code == 200:
-                            async for chunk in resp.aiter_bytes():
+                            async for chunk in resp.aiter_bytes(chunk_size=65536):
                                 yield chunk
                                 # Keep-alive node status selama frame berhasil diterima
                                 state.edge_nodes[gate_id]["last_seen"] = time.time()
@@ -449,7 +449,7 @@ async def _proxy_edge_stream(gate_id: str, endpoint: str = "/stream"):
                         elif resp.status_code == 404 and clean_ep != "/stream":
                             async with client.stream("GET", f"{edge_ip.rstrip('/')}/stream") as resp_fb:
                                 if resp_fb.status_code == 200:
-                                    async for chunk in resp_fb.aiter_bytes():
+                                    async for chunk in resp_fb.aiter_bytes(chunk_size=65536):
                                         yield chunk
                                         state.edge_nodes[gate_id]["last_seen"] = time.time()
                                         state.edge_nodes[gate_id]["status"] = "online"
@@ -467,6 +467,11 @@ async def live_stream(gate_id: str):
         return StreamingResponse(
             _proxy_edge_stream(gate_id, endpoint="/stream"),
             media_type="multipart/x-mixed-replace; boundary=frame",
+            headers={
+                "Cache-Control": "no-cache, no-store, must-revalidate",
+                "Pragma": "no-cache",
+                "X-Accel-Buffering": "no",
+            },
         )
 
     stream = state.stream_registry.get(gate_id)

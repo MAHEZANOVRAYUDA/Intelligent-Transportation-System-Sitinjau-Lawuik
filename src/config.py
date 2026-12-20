@@ -175,8 +175,8 @@ class AppSettings(BaseSettings):
     dataset_capture_interval_sec: float = 0.0
     dataset_capture_max_mb: float = 4096.0
     dataset_capture_hard_examples: bool = False
-    edge_stream_max_fps: float = 15.0
-    edge_stream_jpeg_quality: int = 75
+    edge_stream_max_fps: float = 10.0
+    edge_stream_jpeg_quality: int = 60
 
     model_config = {"env_file": ".env", "extra": "ignore"}
 

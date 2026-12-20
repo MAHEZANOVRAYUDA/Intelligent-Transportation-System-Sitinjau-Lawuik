@@ -253,7 +253,7 @@ async def _dev_mjpeg_generator(gate_id: str):
                     async with httpx.AsyncClient(timeout=stream_timeout) as client:
                         async with client.stream("GET", stream_url) as resp:
                             if resp.status_code == 200:
-                                async for chunk in resp.aiter_bytes():
+                                async for chunk in resp.aiter_bytes(chunk_size=65536):
                                     yield chunk
                                     state.edge_nodes[gate_id]["last_seen"] = time.time()
                                     state.edge_nodes[gate_id]["status"] = "online"
@@ -261,7 +261,7 @@ async def _dev_mjpeg_generator(gate_id: str):
                                 # Fallback jika edge node belum diperbarui ke versi dual stream
                                 async with client.stream("GET", f"{edge_ip.rstrip('/')}/stream") as resp_fallback:
                                     if resp_fallback.status_code == 200:
-                                        async for chunk in resp_fallback.aiter_bytes():
+                                        async for chunk in resp_fallback.aiter_bytes(chunk_size=65536):
                                             yield chunk
                                             state.edge_nodes[gate_id]["last_seen"] = time.time()
                                             state.edge_nodes[gate_id]["status"] = "online"
@@ -297,6 +297,11 @@ async def dev_stream(gate_id: str):
     return StreamingResponse(
         _dev_mjpeg_generator(gate_id),
         media_type="multipart/x-mixed-replace; boundary=frame",
+        headers={
+            "Cache-Control": "no-cache, no-store, must-revalidate",
+            "Pragma": "no-cache",
+            "X-Accel-Buffering": "no",
+        },
     )
 
 

@@ -7,6 +7,7 @@ import logging
 import time
 import psutil
 from contextlib import asynccontextmanager
+from datetime import datetime
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -24,7 +25,15 @@ from src.api import state
 from src.api.routes.dev import router as dev_router
 from src.capture.stream_manager import RTSPStreamManager
 from src.config import ensure_directories, get_gate_config, get_settings, get_stream_config
-from src.storage.database import clear_all_records, get_recent_snapshots, get_today_crossings, init_db, save_crossing
+from src.storage.database import (
+    clear_all_records,
+    get_recent_snapshots,
+    get_today_crossings,
+    has_edge_batch,
+    init_db,
+    record_edge_batch,
+    save_crossing,
+)
 from src.worker.detection_worker import DetectionWorker
 
 logging.basicConfig(
@@ -510,6 +519,22 @@ class PayloadGerbang(BaseModel):
     bus: int = 0
     truk: int = 0
     interval_menit: int = 5
+    is_replay: bool | None = None
+    batch_id: str | None = None
+    counts_in: dict[str, int] | None = None
+    counts_out: dict[str, int] | None = None
+
+
+def _parse_event_timestamp(raw_ts: str | None) -> datetime:
+    if raw_ts:
+        try:
+            dt = datetime.fromisoformat(raw_ts.replace("Z", "+00:00"))
+            if dt.tzinfo is not None:
+                dt = dt.astimezone().replace(tzinfo=None)
+            return dt
+        except ValueError:
+            pass
+    return datetime.now()
 
 
 @app.post("/api/lapor-lalin")
@@ -517,16 +542,20 @@ async def terima_lapor_lalin(payload: PayloadGerbang, request: Request):
     """
     Endpoint Ingestion data lalu lintas dari Edge Node (Raspberry Pi 5 + Hailo-8L).
     Menerima agregasi interval (default 5 menit) dan memproses sesuai standar PKJI 2023.
+    Mendukung deteksi replay offline idempoten & penyimpanan timestamp kejadian asli.
     """
     from src.config import get_pkji_config
     pkji = get_pkji_config()
     kapasitas_jalan = float(pkji.practical_capacity_c)
 
-    # Update status Edge Node pada server pusat
+    now = time.time()
     gid = payload.gate_id.upper().replace("GERBANG_", "")
     client_ip = request.client.host if request.client else None
+
+    # Simpan nilai last_seen SEBELUM diperbarui agar deteksi replay akurat
+    prev_last_seen = state.edge_nodes.get(gid, {}).get("last_seen", 0.0) or 0.0
     if gid in state.edge_nodes:
-        state.edge_nodes[gid]["last_seen"] = time.time()
+        state.edge_nodes[gid]["last_seen"] = now
         state.edge_nodes[gid]["status"] = "online"
         if client_ip:
             state.edge_nodes[gid]["ip"] = client_ip
@@ -564,30 +593,78 @@ async def terima_lapor_lalin(payload: PayloadGerbang, request: Request):
     else:
         status = "MACET / ARUS JENUH"
 
-    # Simpan transaksi ke database & occupancy manager jika ini merupakan kuras offline buffer
-    now = time.time()
-    last_hb = state.edge_nodes.get(gid, {}).get("last_seen", 0) or 0
-    is_offline_replay = (now - last_hb > 30.0)
-    if is_offline_replay:
-        dir_str = "in" if is_naik else "out"
-        classes_data = [("motor", payload.motor), ("mobil", payload.mobil), ("bus", payload.bus), ("truck", payload.truk)]
-        for c_name, count_val in classes_data:
-            if count_val > 0:
-                for _ in range(count_val):
-                    save_crossing(gate_id=gid, direction=dir_str, class_name=c_name, confidence=0.90)
-                    if dir_str == "in":
-                        state.occupancy_manager.register_entry(c_name, gate=gid, direction="menanjak" if gid == "A" else "menurun")
-                    else:
-                        state.occupancy_manager.register_exit(c_name, gate=gid, direction="menurun" if gid == "A" else "menanjak")
+    # Cek idempotency key agar retry tidak menyebabkan pencatatan ganda
+    batch_id = payload.batch_id or f"{gid}:{payload.arah}:{payload.timestamp}"
+    event_ts = _parse_event_timestamp(payload.timestamp)
+    event_age_sec = max(0.0, (datetime.now() - event_ts).total_seconds())
+
+    is_offline_replay = bool(
+        payload.is_replay is True
+        or (prev_last_seen <= 0.0)
+        or ((now - prev_last_seen) > 30.0)
+        or (event_age_sec > 90.0)
+    )
+
+    saved_count = 0
+    is_duplicate = False
+    if has_edge_batch(batch_id):
+        is_duplicate = True
+        logger.info("[LAPOR-LALIN DUPLICATE SKIP] batch_id=%s sudah diproses sebelumnya.", batch_id)
+    elif is_offline_replay:
+        # Hanya daftarkan ke occupancy live jika kejadian masih dalam 2 jam terakhir
+        update_live_occupancy = event_age_sec <= 7200.0
+        if payload.counts_in or payload.counts_out:
+            for d_name, d_map in (("in", payload.counts_in or {}), ("out", payload.counts_out or {})):
+                for c_name in ("motor", "mobil", "bus", "truck"):
+                    count_val = int(d_map.get(c_name, 0) or 0)
+                    for _ in range(max(0, count_val)):
+                        save_crossing(
+                            gate_id=gid,
+                            direction=d_name,
+                            class_name=c_name,
+                            confidence=0.90,
+                            timestamp=event_ts,
+                        )
+                        saved_count += 1
+                        if update_live_occupancy:
+                            if d_name == "in":
+                                state.occupancy_manager.register_entry(c_name, gate=gid, direction="menanjak" if gid == "A" else "menurun")
+                            else:
+                                state.occupancy_manager.register_exit(c_name, gate=gid, direction="menurun" if gid == "A" else "menanjak")
+        else:
+            dir_str = "in" if is_naik else "out"
+            classes_data = [("motor", payload.motor), ("mobil", payload.mobil), ("bus", payload.bus), ("truck", payload.truk)]
+            for c_name, count_val in classes_data:
+                if count_val > 0:
+                    for _ in range(count_val):
+                        save_crossing(
+                            gate_id=gid,
+                            direction=dir_str,
+                            class_name=c_name,
+                            confidence=0.90,
+                            timestamp=event_ts,
+                        )
+                        saved_count += 1
+                        if update_live_occupancy:
+                            if dir_str == "in":
+                                state.occupancy_manager.register_entry(c_name, gate=gid, direction="menanjak" if gid == "A" else "menurun")
+                            else:
+                                state.occupancy_manager.register_exit(c_name, gate=gid, direction="menurun" if gid == "A" else "menanjak")
+        record_edge_batch(batch_id=batch_id, gate_id=gid, event_timestamp=payload.timestamp)
+    else:
+        record_edge_batch(batch_id=batch_id, gate_id=gid, event_timestamp=payload.timestamp)
 
     logger.info(
-        "[LAPOR-LALIN INGEST] %s (%s) -> Q=%.1f smp/jam, C=%.1f, DS=%.3f, Status=%s",
+        "[LAPOR-LALIN INGEST] %s (%s) -> Q=%.1f smp/jam, C=%.1f, DS=%.3f, Status=%s, replay=%s, saved=%d, dup=%s",
         payload.gate_id,
         payload.arah,
         volume_q_jam,
         kapasitas_jalan,
         ds,
         status,
+        is_offline_replay,
+        saved_count,
+        is_duplicate,
     )
 
     return {
@@ -598,6 +675,9 @@ async def terima_lapor_lalin(payload: PayloadGerbang, request: Request):
         "kapasitas_jalan": kapasitas_jalan,
         "derajat_kejenuhan_ds": ds,
         "keputusan_pakar": status,
+        "is_replay": is_offline_replay,
+        "saved_crossings": saved_count,
+        "duplicate": is_duplicate,
     }
 
 
@@ -606,6 +686,8 @@ class EdgeHeartbeatPayload(BaseModel):
     backend: str = "hailo"
     fps: float = 0.0
     buffer_count: int = 0
+    camera_connected: bool | None = None
+    health: dict[str, Any] | None = None
     total_in: int | dict[str, Any] = 0
     total_out: int | dict[str, Any] = 0
     counts_in: dict[str, Any] = Field(default_factory=dict)
@@ -666,7 +748,7 @@ async def edge_heartbeat(payload: EdgeHeartbeatPayload, request: Request):
 
     if gid in state.edge_nodes:
         now_ts = time.time()
-        state.edge_nodes[gid].update({
+        update_fields = {
             "status": "online",
             "last_seen": now_ts,
             "last_heartbeat": now_ts,
@@ -681,7 +763,12 @@ async def edge_heartbeat(payload: EdgeHeartbeatPayload, request: Request):
             "detection_count": payload.detection_count,
             "track_count": payload.track_count,
             "ip": client_ip,
-        })
+        }
+        if payload.camera_connected is not None:
+            update_fields["camera_connected"] = payload.camera_connected
+        if payload.health is not None:
+            update_fields["health"] = payload.health
+        state.edge_nodes[gid].update(update_fields)
     cal = state.edge_calibrations.get(gid)
     return {"status": "ok", "gate_id": gid, "calibration": cal}
 

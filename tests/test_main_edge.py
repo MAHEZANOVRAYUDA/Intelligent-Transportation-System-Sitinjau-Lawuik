@@ -293,3 +293,65 @@ def test_dual_gate_mode_enabled_when_gate_b_edge_active(monkeypatch):
         )
         assert resp.status_code == 200
         assert state.occupancy_manager._dual_gate_mode is True
+
+
+def test_mask_rtsp_url():
+    from main_edge import _mask_rtsp_url
+
+    raw = "rtsp://admin:dummytestpass@192.0.2.10:5543/0123456789abcdef0123456789abcdef/live/channel0"
+    masked = _mask_rtsp_url(raw)
+    assert "dummytestpass" not in masked
+    assert "0123456789abcdef0123456789abcdef" not in masked
+    assert "192.0.2.10:5543" in masked
+    assert _mask_rtsp_url("") == "Demo/Webcam"
+
+
+def test_lapor_lalin_offline_replay_idempotency_and_timestamp():
+    from datetime import datetime
+    from fastapi.testclient import TestClient
+    from src.api.main import app
+    from src.storage.database import VehicleCrossing, get_session
+
+    with TestClient(app) as client:
+        # Simulasikan Gate B baru saja mengirim heartbeat online
+        client.post(
+            "/api/edge/heartbeat",
+            json={"gate_id": "B", "backend": "hailo", "fps": 19.5, "camera_connected": True},
+        )
+        # Kirim replay lama (2 hari lalu) meski heartbeat baru saja aktif
+        payload = {
+            "gate_id": "GERBANG_B",
+            "arah": "MENURUN",
+            "timestamp": "2026-12-20T22:15:00",
+            "motor": 2,
+            "mobil": 3,
+            "bus": 1,
+            "truk": 0,
+            "interval_menit": 5,
+            "batch_id": "test-replay-batch-001",
+        }
+        r1 = client.post("/api/lapor-lalin", json=payload)
+        assert r1.status_code == 200
+        d1 = r1.json()
+        assert d1["is_replay"] is True
+        assert d1["saved_crossings"] == 6
+        assert d1["duplicate"] is False
+
+        # Kirim ulang batch yang sama -> harus terdeteksi duplikat & tidak double-save
+        r2 = client.post("/api/lapor-lalin", json=payload)
+        assert r2.status_code == 200
+        d2 = r2.json()
+        assert d2["duplicate"] is True
+        assert d2["saved_crossings"] == 0
+
+        # Verifikasi timestamp asli tersimpan di DB
+        sess = get_session()
+        try:
+            rows = (
+                sess.query(VehicleCrossing)
+                .filter(VehicleCrossing.gate_id == "B", VehicleCrossing.timestamp == datetime(2026, 12, 20, 22, 15, 0))
+                .all()
+            )
+            assert len(rows) == 6
+        finally:
+            sess.close()

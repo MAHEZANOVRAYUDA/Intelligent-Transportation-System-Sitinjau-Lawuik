@@ -3,7 +3,7 @@ from __future__ import annotations
 import threading
 from datetime import datetime
 
-from sqlalchemy import Column, DateTime, Float, Integer, String, create_engine, func
+from sqlalchemy import Column, DateTime, Float, Integer, String, create_engine, event, func
 from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
 
 from src.config import get_settings
@@ -54,6 +54,15 @@ class HourlyAggregate(Base):
     dominant_status = Column(String(20))
 
 
+class ProcessedEdgeBatch(Base):
+    __tablename__ = "processed_edge_batches"
+
+    batch_id = Column(String(128), primary_key=True)
+    gate_id = Column(String(16), index=True)
+    event_timestamp = Column(String(64), nullable=True)
+    processed_at = Column(DateTime, default=datetime.now, index=True)
+
+
 _engine = None
 _SessionLocal = None
 
@@ -63,6 +72,15 @@ def init_db() -> sessionmaker[Session]:
     _, env = get_settings()
     db_url = env.database_url
     _engine = create_engine(db_url, connect_args={"check_same_thread": False})
+    if db_url.startswith("sqlite"):
+        @event.listens_for(_engine, "connect")
+        def _set_sqlite_pragma(dbapi_connection, _connection_record):
+            cur = dbapi_connection.cursor()
+            try:
+                cur.execute("PRAGMA journal_mode=WAL;")
+                cur.execute("PRAGMA synchronous=NORMAL;")
+            finally:
+                cur.close()
     Base.metadata.create_all(_engine)
     _SessionLocal = sessionmaker(bind=_engine, autoflush=False, autocommit=False)
     return _SessionLocal
@@ -86,13 +104,49 @@ def invalidate_today_cache() -> None:
         _today_cache_date = None
 
 
+def has_edge_batch(batch_id: str) -> bool:
+    """Memeriksa apakah batch laporan edge dengan batch_id tertentu sudah pernah diproses."""
+    if not batch_id:
+        return False
+    session = get_session()
+    try:
+        return session.query(ProcessedEdgeBatch.batch_id).filter_by(batch_id=batch_id).first() is not None
+    finally:
+        session.close()
+
+
+def record_edge_batch(batch_id: str, gate_id: str, event_timestamp: str | None = None) -> None:
+    """Mencatat batch_id laporan edge yang sudah berhasil diproses untuk mencegah duplikasi."""
+    if not batch_id:
+        return
+    session = get_session()
+    try:
+        existing = session.query(ProcessedEdgeBatch.batch_id).filter_by(batch_id=batch_id).first()
+        if existing is None:
+            session.add(
+                ProcessedEdgeBatch(
+                    batch_id=batch_id,
+                    gate_id=gate_id,
+                    event_timestamp=event_timestamp,
+                    processed_at=datetime.now(),
+                )
+            )
+            session.commit()
+    except Exception:
+        session.rollback()
+    finally:
+        session.close()
+
+
 def save_crossing(
     gate_id: str,
     direction: str,
     class_name: str,
     confidence: float,
     track_id: int | None = None,
+    timestamp: datetime | None = None,
 ) -> None:
+    event_ts = timestamp if timestamp is not None else datetime.now()
     session = get_session()
     try:
         record = VehicleCrossing(
@@ -101,16 +155,18 @@ def save_crossing(
             class_name=class_name,
             confidence=confidence,
             track_id=track_id,
-            timestamp=datetime.now(),
+            timestamp=event_ts,
         )
         session.add(record)
         session.commit()
     finally:
         session.close()
 
-    # Perbarui in-memory cache secara atomik (O(1), zero disk I/O)
+    # Perbarui in-memory cache secara atomik hanya jika event bertanggal hari ini
     global _today_cache, _today_cache_date
     today_str = datetime.now().strftime("%Y-%m-%d")
+    if event_ts.strftime("%Y-%m-%d") != today_str:
+        return
     with _cache_lock:
         if _today_cache is not None and _today_cache_date == today_str:
             target = _today_cache["in"] if direction == "in" else _today_cache["out"]

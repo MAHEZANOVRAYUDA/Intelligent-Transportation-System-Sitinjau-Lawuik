@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import time
 from datetime import datetime
 from pathlib import Path
@@ -99,7 +100,10 @@ class DatasetCaptureManager:
             logger.warning("Gagal meng-encode frame dataset %s", target_path)
             return None
 
-        target_path.write_bytes(buf.tobytes())
+        # Atomic write agar mati listrik mendadak tidak menyisakan file JPEG korup
+        tmp_path = target_path.with_suffix(".tmp")
+        tmp_path.write_bytes(buf.tobytes())
+        os.replace(tmp_path, target_path)
         self._saved_since_quota_check += 1
         if self._saved_since_quota_check >= self.quota_check_every_n:
             self._saved_since_quota_check = 0

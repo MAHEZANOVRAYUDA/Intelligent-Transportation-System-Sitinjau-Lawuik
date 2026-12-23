@@ -15,10 +15,21 @@
 set -u
 
 LOG_FILE="/var/log/sitinjau-watchdog.log"
+MAX_LOG_BYTES=2097152         # 2 MB maksimum agar disk tidak penuh
 FAIL_COUNT_FILE="/run/sitinjau_net_fail_count"
-MAX_NET_FAILS=8            # 8 x 2 menit = ~16 menit tanpa internet sebelum reboot
+REBOOT_STATE_FILE="/var/lib/sitinjau_watchdog_last_reboot"
+MAX_NET_FAILS=12              # 12 x 2 menit = ~24 menit tanpa internet sebelum pertimbangkan reboot
 MIN_UPTIME_BEFORE_REBOOT=900  # 15 menit (cegah boot-loop saat router masih mati)
-WIFI_FALLBACK_NAME="UPPKB LUBUK SELASIH"
+REBOOT_COOLDOWN_SEC=7200      # Maksimal 1 reboot per 2 jam saat ISP mati lama
+WIFI_FALLBACK_NAME="${WIFI_FALLBACK_NAME:-UPPKB LUBUK SELASIH}"
+
+# Rotasi log sederhana jika melebihi batas ukuran
+if [ -f "$LOG_FILE" ]; then
+    log_size=$(stat -c%s "$LOG_FILE" 2>/dev/null || echo 0)
+    if [ "$log_size" -gt "$MAX_LOG_BYTES" ]; then
+        tail -n 1000 "$LOG_FILE" > "${LOG_FILE}.tmp" && mv "${LOG_FILE}.tmp" "$LOG_FILE"
+    fi
+fi
 
 log() {
     echo "$(date '+%Y-%m-%d %H:%M:%S') [WATCHDOG] $*" >> "$LOG_FILE"
@@ -32,13 +43,19 @@ get_uptime_sec() {
     awk '{print int($1)}' /proc/uptime 2>/dev/null || echo 0
 }
 
-# 1. Pastikan layanan inti Edge AI tetap berjalan & merespons
+# 1. Pastikan layanan inti Edge AI tetap berjalan & merespons (beri jeda startup >30 detik)
 if ! systemctl is-active --quiet sitinjau-edge.service; then
     log "sitinjau-edge.service tidak aktif -> restart..."
     systemctl restart sitinjau-edge.service
-elif ! curl -fsS --max-time 4 http://127.0.0.1:8080/api/status >/dev/null 2>&1; then
-    log "sitinjau-edge.service tidak merespons di :8080 -> restart..."
-    systemctl restart sitinjau-edge.service
+else
+    active_ts=$(systemctl show sitinjau-edge.service -p ActiveEnterTimestampMonotonic --value 2>/dev/null || echo 0)
+    now_mono=$(awk '{print int($1 * 1000000)}' /proc/uptime 2>/dev/null || echo 0)
+    if [ "$active_ts" -gt 0 ] && [ $((now_mono - active_ts)) -gt 30000000 ]; then
+        if ! curl -fsS --max-time 4 http://127.0.0.1:8080/api/status >/dev/null 2>&1; then
+            log "sitinjau-edge.service tidak merespons di :8080 -> restart..."
+            systemctl restart sitinjau-edge.service
+        fi
+    fi
 fi
 
 # 2. Cek konektivitas internet & pulihkan otomatis
@@ -64,12 +81,19 @@ else
         fi
     fi
 
-    # Reboot sebagai jalan terakhir jika gagal terlalu lama & uptime sudah cukup aman
+    # Reboot sebagai jalan terakhir jika gagal terlalu lama, uptime cukup aman, DAN sudah lewat cooldown 2 jam
     uptime_sec=$(get_uptime_sec)
-    if [ "$fails" -ge "$MAX_NET_FAILS" ] && [ "$uptime_sec" -ge "$MIN_UPTIME_BEFORE_REBOOT" ]; then
-        log "Internet mati >= ${MAX_NET_FAILS} siklus & uptime ${uptime_sec}s -> reboot sistem!"
+    now_epoch=$(date +%s)
+    last_reboot_epoch=0
+    [ -f "$REBOOT_STATE_FILE" ] && last_reboot_epoch=$(cat "$REBOOT_STATE_FILE" 2>/dev/null || echo 0)
+    since_last_reboot=$((now_epoch - last_reboot_epoch))
+    if [ "$fails" -ge "$MAX_NET_FAILS" ] && [ "$uptime_sec" -ge "$MIN_UPTIME_BEFORE_REBOOT" ] && [ "$since_last_reboot" -ge "$REBOOT_COOLDOWN_SEC" ]; then
+        log "Internet mati >= ${MAX_NET_FAILS} siklus, uptime ${uptime_sec}s, cooldown ${since_last_reboot}s -> reboot sistem!"
+        echo "$now_epoch" > "$REBOOT_STATE_FILE"
         rm -f "$FAIL_COUNT_FILE"
         systemctl reboot
+    elif [ "$fails" -ge "$MAX_NET_FAILS" ]; then
+        log "Internet masih mati (${fails} siklus), namun reboot ditunda (cooldown ${since_last_reboot}s/${REBOOT_COOLDOWN_SEC}s)."
     fi
     exit 0
 fi

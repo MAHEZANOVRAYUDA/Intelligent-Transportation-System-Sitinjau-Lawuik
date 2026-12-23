@@ -126,3 +126,51 @@ def test_sync_client_flush_recovery(temp_buffer: EdgeBufferManager):
         flushed = client.flush_pending_buffer(batch_size=10)
         assert flushed == 2
         assert temp_buffer.count() == 0
+
+
+def test_sync_client_skips_empty_offline_enqueue(temp_buffer: EdgeBufferManager):
+    client = EdgeSyncClient(
+        server_url="http://mock-server:8000",
+        gate_id="GERBANG_B",
+        buffer_manager=temp_buffer,
+    )
+    with patch("requests.post", side_effect=Exception("Offline")):
+        ok = client.send_or_buffer(
+            arah="MENURUN",
+            timestamp="2026-12-21T12:00:00",
+            motor=0,
+            mobil=0,
+            bus=0,
+            truk=0,
+        )
+    assert ok is False
+    assert temp_buffer.count() == 0
+
+
+def test_sync_client_flush_increments_retry_and_drops_empty(temp_buffer: EdgeBufferManager):
+    # Enqueue 1 empty row and 1 non-empty row
+    temp_buffer.enqueue("GERBANG_B", "MENURUN", "2026-12-21T10:00:00", 0, 0, 0, 0)
+    temp_buffer.enqueue("GERBANG_B", "MENURUN", "2026-12-21T10:05:00", 2, 1, 0, 0)
+    client = EdgeSyncClient(
+        server_url="http://mock-server:8000",
+        gate_id="GERBANG_B",
+        buffer_manager=temp_buffer,
+    )
+    with patch("requests.post", side_effect=Exception("Timeout")):
+        flushed = client.flush_pending_buffer(batch_size=10)
+
+    # Empty row cleared; non-empty row stays with retry_count=1
+    assert flushed == 1
+    remaining = temp_buffer.peek(limit=10)
+    assert len(remaining) == 1
+    assert remaining[0]["motor"] == 2
+    assert remaining[0]["retry_count"] == 1
+
+
+def test_buffer_wal_and_retention(tmp_path):
+    db_path = tmp_path / "wal_buf.db"
+    buf = EdgeBufferManager(db_path=db_path, max_records=100)
+    for i in range(105):
+        buf.enqueue("GERBANG_B", "MENURUN", f"2026-12-21T10:{i % 60:02d}:00", i, 0, 0, 0)
+    assert buf.count() == 100
+    assert buf.peek(limit=1)[0]["motor"] == 5

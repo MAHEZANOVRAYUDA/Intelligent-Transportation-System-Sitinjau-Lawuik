@@ -9,7 +9,10 @@ import argparse
 import json
 import logging
 import os
+import re
+import shutil
 import signal
+import subprocess
 import sys
 import threading
 import time
@@ -34,6 +37,56 @@ logging.basicConfig(
     format="%(asctime)s [%(levelname)s] [%(name)s] %(message)s",
 )
 logger = logging.getLogger("SitinjauEdge")
+
+
+def _mask_rtsp_url(url: str) -> str:
+    """Menyamarkan password dan token path pada URL RTSP agar tidak bocor ke log."""
+    if not url:
+        return "Demo/Webcam"
+    masked = re.sub(r"(rtsp://[^:@/]+:)[^@/]+@", r"\1***@", url)
+    masked = re.sub(r"/[0-9a-fA-F]{16,}/", "/***/", masked)
+    return masked
+
+
+def _collect_system_health() -> dict:
+    """Mengumpulkan telemetri kesehatan dasar Raspberry Pi (suhu, tegangan, disk, RAM, uptime)."""
+    health: dict = {}
+    try:
+        with open("/proc/uptime", "r", encoding="utf-8") as f:
+            health["uptime_sec"] = int(float(f.read().split()[0]))
+    except Exception:
+        pass
+    try:
+        with open("/sys/class/thermal/thermal_zone0/temp", "r", encoding="utf-8") as f:
+            health["cpu_temp_c"] = round(int(f.read().strip()) / 1000.0, 1)
+    except Exception:
+        pass
+    try:
+        du = shutil.disk_usage("/")
+        health["disk_used_pct"] = round((du.used / du.total) * 100.0, 1) if du.total else 0.0
+    except Exception:
+        pass
+    try:
+        meminfo = {}
+        with open("/proc/meminfo", "r", encoding="utf-8") as f:
+            for line in f:
+                parts = line.split()
+                if len(parts) >= 2:
+                    meminfo[parts[0].rstrip(":")] = int(parts[1])
+        total = meminfo.get("MemTotal", 0)
+        avail = meminfo.get("MemAvailable", 0)
+        if total > 0:
+            health["ram_used_pct"] = round(((total - avail) / total) * 100.0, 1)
+    except Exception:
+        pass
+    if shutil.which("vcgencmd"):
+        try:
+            out = subprocess.check_output(["vcgencmd", "get_throttled"], text=True, timeout=1.5).strip()
+            if "=" in out:
+                health["throttled"] = out.split("=", 1)[1].strip()
+        except Exception:
+            pass
+    return health
 
 
 
@@ -293,14 +346,20 @@ class EdgeHTTPHandler(BaseHTTPRequestHandler):
     </div>
   </div>
   <script>
+    function sumCounts(val) {{
+      if (val && typeof val === 'object') {{
+        return Object.values(val).reduce((acc, n) => acc + (Number(n) || 0), 0);
+      }}
+      return Number(val) || 0;
+    }}
     async function updateStats() {{
       try {{
         const res = await fetch('/api/status');
         if (res.ok) {{
           const d = await res.json();
           document.getElementById('val-fps').textContent = (d.fps || 0).toFixed(1) + ' FPS';
-          document.getElementById('val-in').textContent = d.counts_in ?? 0;
-          document.getElementById('val-out').textContent = d.counts_out ?? 0;
+          document.getElementById('val-in').textContent = sumCounts(d.counts_in);
+          document.getElementById('val-out').textContent = sumCounts(d.counts_out);
           document.getElementById('val-buf').textContent = (d.buffer_count ?? 0) + ' rekaman';
         }}
       }} catch (e) {{}}
@@ -420,6 +479,7 @@ class SitinjauEdgeRunner:
         self.web_port = web_port
         self.stream_holder = EdgeStreamHolder() if (self.web_stream or self.preview) else None
         self.running = False
+        self.camera_connected = False
         self.last_heartbeat_time = 0.0
 
         # Muat konfigurasi gerbang & tracking
@@ -520,7 +580,7 @@ class SitinjauEdgeRunner:
     def start(self) -> None:
         logger.info("=== Memulai Node Edge Sitinjau Lauik ===")
         logger.info("Gerbang        : %s (%s)", self.gate_id, self.gate_cfg.name)
-        logger.info("RTSP Stream    : %s", self.rtsp_url or "Demo/Webcam")
+        logger.info("RTSP Stream    : %s", _mask_rtsp_url(self.rtsp_url))
         logger.info("Server Pusat   : %s", self.server_url)
         logger.info("Interval Lapor : %d menit", self.interval_menit)
         logger.info("Backend Model  : %s", self.backend)
@@ -555,6 +615,7 @@ class SitinjauEdgeRunner:
                     )
                     in_count = sum(int(v) for v in counts_in_dict.values())
                     out_count = sum(int(v) for v in counts_out_dict.values())
+                    buf_count = self.buffer.count()
                     res = self.sync_client.send_heartbeat(
                         backend=active_backend,
                         fps=round(self.fps_meter, 1),
@@ -562,12 +623,16 @@ class SitinjauEdgeRunner:
                         total_out=out_count,
                         counts_in=counts_in_dict,
                         counts_out=counts_out_dict,
-                        buffer_count=self.buffer.count(),
+                        buffer_count=buf_count,
                         frame_width=self.frame_width,
                         frame_height=self.frame_height,
                         detection_count=self.latest_detection_count,
                         track_count=self.latest_track_count,
+                        camera_connected=self.camera_connected,
+                        health=_collect_system_health(),
                     )
+                    if res and buf_count > 0:
+                        self.sync_client.flush_pending_buffer(batch_size=50)
                     cal = getattr(self.sync_client, "latest_calibration", None)
                     if isinstance(cal, dict):
                         changed = False
@@ -635,6 +700,7 @@ class SitinjauEdgeRunner:
         return cap
 
     def _mark_stream_disconnected(self) -> None:
+        self.camera_connected = False
         self.fps_meter = 0.0
         self.frame_count = 0
         if self.stream_holder:
@@ -685,17 +751,22 @@ class SitinjauEdgeRunner:
         return detections, stable_tracks
 
     def _run_loop(self) -> None:
-        reconnect_delay = 3.0
+        base_reconnect_delay = 3.0
+        reconnect_delay = base_reconnect_delay
+        max_reconnect_delay = 30.0
         while self.running:
-            logger.info("Mencoba membuka RTSP feed: %s...", self.rtsp_url or "0")
+            logger.info("Mencoba membuka RTSP feed: %s...", _mask_rtsp_url(self.rtsp_url))
             cap = self._open_capture()
 
             if not cap.isOpened():
                 self._mark_stream_disconnected()
                 logger.warning("Gagal koneksi kamera. Coba lagi dalam %.1f detik...", reconnect_delay)
                 time.sleep(reconnect_delay)
+                reconnect_delay = min(max_reconnect_delay, reconnect_delay * 2.0)
                 continue
 
+            reconnect_delay = base_reconnect_delay
+            self.camera_connected = True
             logger.info("Koneksi kamera aktif! Menstabilkan decoder stream...")
             # Buang beberapa frame awal agar paket I-frame (SPS/PPS) sinkron dan tidak menimbulkan artefak POC
             for _ in range(3):
@@ -819,6 +890,9 @@ class SitinjauEdgeRunner:
     def _dispatch_interval_report(self) -> None:
         """Mengirimkan akumulasi hitungan ke server pusat atau menyimpan ke offline buffer."""
         total = sum(self.counts_interval.values())
+        if total == 0:
+            logger.info("[DISPATCH] Tidak ada kendaraan dalam %d menit terakhir, melewati pengiriman kosong.", self.interval_menit)
+            return
         logger.info(
             "[DISPATCH] Mengirim akumulasi %d menit (Total %d unit): %s",
             self.interval_menit,

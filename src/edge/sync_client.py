@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import uuid
 from typing import Any
 import requests
 
@@ -40,8 +41,10 @@ class EdgeSyncClient:
         frame_height: int = 1440,
         detection_count: int = 0,
         track_count: int = 0,
+        camera_connected: bool | None = None,
+        health: dict[str, Any] | None = None,
     ) -> bool:
-        """Kirim sinyal heartbeat ringan ke server pusat termasuk breakdown kelas kendaraan."""
+        """Kirim sinyal heartbeat ringan ke server pusat termasuk breakdown kelas & status kamera."""
         payload = {
             "gate_id": self.gate_id,
             "backend": backend,
@@ -56,6 +59,10 @@ class EdgeSyncClient:
             "detection_count": detection_count,
             "track_count": track_count,
         }
+        if camera_connected is not None:
+            payload["camera_connected"] = camera_connected
+        if health is not None:
+            payload["health"] = health
         endpoint = f"{self.server_url}/api/edge/heartbeat"
         try:
             resp = requests.post(endpoint, json=payload, timeout=2.0)
@@ -82,10 +89,14 @@ class EdgeSyncClient:
         bus: int,
         truk: int,
         interval_menit: int = 5,
+        batch_id: str | None = None,
     ) -> bool:
         """
-        Kirim data ke server pusat. Jika koneksi gagal, simpan ke antrean offline buffer.
+        Kirim data ke server pusat. Jika koneksi gagal, simpan ke antrean offline buffer
+        (lewati enqueue jika seluruh hitungan 0 agar buffer tidak penuh baris kosong).
         """
+        total = int(motor) + int(mobil) + int(bus) + int(truk)
+        bid = batch_id or str(uuid.uuid4())
         payload = {
             "gate_id": self.gate_id,
             "arah": arah,
@@ -95,6 +106,8 @@ class EdgeSyncClient:
             "bus": bus,
             "truk": truk,
             "interval_menit": interval_menit,
+            "is_replay": False,
+            "batch_id": bid,
         }
 
         endpoint = f"{self.server_url}/api/lapor-lalin"
@@ -107,6 +120,22 @@ class EdgeSyncClient:
                 return True
             else:
                 logger.warning("[SYNC GAGAL] Status code: %d, isi: %s", resp.status_code, resp.text)
+                if total > 0:
+                    self.buffer.enqueue(
+                        gate_id=self.gate_id,
+                        arah=arah,
+                        timestamp=timestamp,
+                        motor=motor,
+                        mobil=mobil,
+                        bus=bus,
+                        truk=truk,
+                        interval_menit=interval_menit,
+                        batch_id=bid,
+                    )
+                return False
+        except Exception as e:
+            logger.warning("[OFFLINE] Gangguan koneksi ke %s: %s.", endpoint, e)
+            if total > 0:
                 self.buffer.enqueue(
                     gate_id=self.gate_id,
                     arah=arah,
@@ -116,23 +145,13 @@ class EdgeSyncClient:
                     bus=bus,
                     truk=truk,
                     interval_menit=interval_menit,
+                    batch_id=bid,
                 )
-                return False
-        except Exception as e:
-            logger.warning("[OFFLINE] Gangguan koneksi ke %s: %s. Menyimpan ke buffer lokal.", endpoint, e)
-            self.buffer.enqueue(
-                gate_id=self.gate_id,
-                arah=arah,
-                timestamp=timestamp,
-                motor=motor,
-                mobil=mobil,
-                bus=bus,
-                truk=truk,
-                interval_menit=interval_menit,
-            )
+            else:
+                logger.info("[BUFFER SKIP] Melewati enqueue rekaman kosong (0 kendaraan).")
             return False
 
-    def flush_pending_buffer(self, batch_size: int = 25) -> int:
+    def flush_pending_buffer(self, batch_size: int = 50) -> int:
         """
         Mengirimkan rekaman offline yang tertunda secara berurutan saat internet kembali online.
         """
@@ -145,6 +164,12 @@ class EdgeSyncClient:
         success_ids: list[int] = []
 
         for record in pending:
+            total = int(record["motor"]) + int(record["mobil"]) + int(record["bus"]) + int(record["truk"])
+            if total <= 0:
+                # Bersihkan baris kosong lama tanpa membuang bandwidth
+                success_ids.append(record["id"])
+                continue
+            bid = record.get("batch_id") or f"{record['gate_id']}:{record['arah']}:{record['timestamp']}"
             payload = {
                 "gate_id": record["gate_id"],
                 "arah": record["arah"],
@@ -154,6 +179,8 @@ class EdgeSyncClient:
                 "bus": record["bus"],
                 "truk": record["truk"],
                 "interval_menit": record["interval_menit"],
+                "is_replay": True,
+                "batch_id": bid,
             }
             try:
                 resp = requests.post(endpoint, json=payload, timeout=self.timeout_sec)
@@ -161,9 +188,11 @@ class EdgeSyncClient:
                     success_ids.append(record["id"])
                 else:
                     logger.warning("[BUFFER FLUSH] Gagal kirim ID %d: %s", record["id"], resp.status_code)
+                    self.buffer.increment_retry([record["id"]])
                     break
             except Exception as e:
                 logger.warning("[BUFFER FLUSH] Koneksi terputus saat flush ID %d: %s", record["id"], e)
+                self.buffer.increment_retry([record["id"]])
                 break
 
         if success_ids:

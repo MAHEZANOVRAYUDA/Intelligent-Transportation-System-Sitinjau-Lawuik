@@ -37,7 +37,10 @@ data/*.sqlite3
 
 # Database
 *.db
+*.db-wal
+*.db-shm
 *.sqlite3
+data/backups/
 
 # Agent & Knowledge Graph Tools
 .agents/

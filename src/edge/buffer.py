@@ -16,8 +16,9 @@ logger = logging.getLogger(__name__)
 class EdgeBufferManager:
     """Manajer antrean lokal SQLite untuk penyimpanan data lalin saat koneksi offline."""
 
-    def __init__(self, db_path: str | pathlib.Path = "offline_buffer.db"):
+    def __init__(self, db_path: str | pathlib.Path = "offline_buffer.db", max_records: int = 5000):
         self.db_path = pathlib.Path(db_path)
+        self.max_records = max(100, int(max_records))
         self._lock = threading.Lock()
         self._init_db()
 
@@ -26,6 +27,8 @@ class EdgeBufferManager:
         conn = sqlite3.connect(str(self.db_path), timeout=10.0)
         conn.row_factory = sqlite3.Row
         try:
+            conn.execute("PRAGMA journal_mode=WAL;")
+            conn.execute("PRAGMA synchronous=NORMAL;")
             yield conn
         finally:
             conn.close()
@@ -44,9 +47,13 @@ class EdgeBufferManager:
                     truk INTEGER NOT NULL DEFAULT 0,
                     interval_menit INTEGER NOT NULL DEFAULT 5,
                     retry_count INTEGER NOT NULL DEFAULT 0,
-                    created_at REAL NOT NULL
+                    created_at REAL NOT NULL,
+                    batch_id TEXT
                 )
             """)
+            cols = {r[1] for r in conn.execute("PRAGMA table_info(antrean_lalin)").fetchall()}
+            if "batch_id" not in cols:
+                conn.execute("ALTER TABLE antrean_lalin ADD COLUMN batch_id TEXT")
             conn.commit()
 
     def enqueue(
@@ -59,16 +66,27 @@ class EdgeBufferManager:
         bus: int,
         truk: int,
         interval_menit: int = 5,
+        batch_id: str | None = None,
     ) -> int:
-        """Menambahkan rekaman lalu lintas ke antrean offline."""
+        """Menambahkan rekaman lalu lintas ke antrean offline dengan batas retensi."""
         with self._lock, self._connection() as conn:
             cur = conn.execute(
                 """
                 INSERT INTO antrean_lalin (
-                    gate_id, arah, timestamp, motor, mobil, bus, truk, interval_menit, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    gate_id, arah, timestamp, motor, mobil, bus, truk, interval_menit, created_at, batch_id
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (gate_id, arah, timestamp, motor, mobil, bus, truk, interval_menit, time.time()),
+                (gate_id, arah, timestamp, motor, mobil, bus, truk, interval_menit, time.time(), batch_id),
+            )
+            # Pangkas rekaman tertua jika antrean melebihi batas maksimum
+            conn.execute(
+                """
+                DELETE FROM antrean_lalin
+                WHERE id NOT IN (
+                    SELECT id FROM antrean_lalin ORDER BY id DESC LIMIT ?
+                )
+                """,
+                (self.max_records,),
             )
             conn.commit()
             record_id = int(cur.lastrowid or 0)
@@ -80,7 +98,7 @@ class EdgeBufferManager:
         with self._lock, self._connection() as conn:
             cur = conn.execute(
                 """
-                SELECT id, gate_id, arah, timestamp, motor, mobil, bus, truk, interval_menit, retry_count
+                SELECT id, gate_id, arah, timestamp, motor, mobil, bus, truk, interval_menit, retry_count, batch_id
                 FROM antrean_lalin
                 ORDER BY id ASC
                 LIMIT ?

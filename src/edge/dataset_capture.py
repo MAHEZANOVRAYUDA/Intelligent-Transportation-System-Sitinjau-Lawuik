@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import logging
 import os
+import queue
+import threading
 import time
 from datetime import datetime
 from pathlib import Path
@@ -29,6 +31,8 @@ class DatasetCaptureManager:
         hard_example_conf_max: float = 0.35,
         hard_example_cooldown_sec: float = 15.0,
         quota_check_every_n: int = 20,
+        async_write: bool = False,
+        queue_size: int = 2,
     ):
         self.output_dir = Path(output_dir)
         self.gate_id = gate_id.upper()
@@ -39,10 +43,68 @@ class DatasetCaptureManager:
         self.hard_example_conf_max = float(hard_example_conf_max)
         self.hard_example_cooldown_sec = max(1.0, float(hard_example_cooldown_sec))
         self.quota_check_every_n = max(1, int(quota_check_every_n))
+        self.async_write = bool(async_write)
 
         self._last_interval_capture: float = 0.0
         self._last_hard_capture: float = 0.0
         self._saved_since_quota_check: int = 0
+        self._queue: queue.Queue | None = None
+        self._stop_event = threading.Event()
+        self._worker_thread: threading.Thread | None = None
+
+        if self.async_write and self.enabled:
+            self._start_writer_thread(max(1, int(queue_size)))
+
+    def _start_writer_thread(self, queue_size: int) -> None:
+        self._queue = queue.Queue(maxsize=queue_size)
+        self._worker_thread = threading.Thread(
+            target=self._writer_loop,
+            name=f"dataset-writer-{self.gate_id}",
+            daemon=True,
+        )
+        self._worker_thread.start()
+
+    def _writer_loop(self) -> None:
+        assert self._queue is not None
+        while not self._stop_event.is_set() or not self._queue.empty():
+            try:
+                item = self._queue.get(timeout=0.2)
+            except queue.Empty:
+                continue
+            try:
+                if item is None:
+                    break
+                frame, trigger, ts, target_path = item
+                self._write_frame_sync(frame, trigger=trigger, ts=ts, target_path=target_path)
+            except Exception as exc:
+                logger.warning("Gagal menulis frame dataset async: %s", exc)
+            finally:
+                self._queue.task_done()
+
+    def flush(self, timeout: float = 3.0) -> None:
+        """Menunggu seluruh antrean penulisan async selesai (untuk pengujian/shutdown)."""
+        if self._queue is None:
+            return
+        deadline = time.monotonic() + max(0.1, float(timeout))
+        while self._queue.unfinished_tasks > 0 and time.monotonic() < deadline:
+            time.sleep(0.02)
+
+    def close(self, timeout: float = 2.0) -> None:
+        """Menghentikan background writer thread dengan aman."""
+        self._stop_event.set()
+        if self._queue is not None:
+            try:
+                self._queue.put_nowait(None)
+            except queue.Full:
+                pass
+        if self._worker_thread is not None and self._worker_thread.is_alive():
+            self._worker_thread.join(timeout=timeout)
+
+    def _build_target_path(self, trigger: str, ts: float) -> Path:
+        dt = datetime.fromtimestamp(ts)
+        day_dir = self.output_dir / f"gate_{self.gate_id}" / dt.strftime("%Y-%m-%d")
+        filename = f"{dt.strftime('%H%M%S_%f')[:10]}_{trigger}.jpg"
+        return day_dir / filename
 
     @property
     def enabled(self) -> bool:
@@ -89,12 +151,27 @@ class DatasetCaptureManager:
         return self._save_frame(frame, trigger=trigger, ts=ts)
 
     def _save_frame(self, frame: np.ndarray, trigger: str, ts: float) -> Path | None:
-        dt = datetime.fromtimestamp(ts)
-        day_dir = self.output_dir / f"gate_{self.gate_id}" / dt.strftime("%Y-%m-%d")
-        day_dir.mkdir(parents=True, exist_ok=True)
+        target_path = self._build_target_path(trigger=trigger, ts=ts)
+        if self.async_write and self._queue is not None:
+            try:
+                self._queue.put_nowait((frame.copy(), trigger, ts, target_path))
+                return target_path
+            except queue.Full:
+                # Jangan pernah memblokir loop video utama jika SD card sedang sibuk
+                return None
+        return self._write_frame_sync(frame, trigger=trigger, ts=ts, target_path=target_path)
 
-        filename = f"{dt.strftime('%H%M%S_%f')[:10]}_{trigger}.jpg"
-        target_path = day_dir / filename
+    def _write_frame_sync(
+        self,
+        frame: np.ndarray,
+        trigger: str,
+        ts: float,
+        target_path: Path | None = None,
+    ) -> Path | None:
+        if target_path is None:
+            target_path = self._build_target_path(trigger=trigger, ts=ts)
+        target_path.parent.mkdir(parents=True, exist_ok=True)
+
         ok, buf = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), self.jpeg_quality])
         if not ok:
             logger.warning("Gagal meng-encode frame dataset %s", target_path)

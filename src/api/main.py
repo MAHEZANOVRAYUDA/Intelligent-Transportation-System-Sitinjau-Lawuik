@@ -17,6 +17,7 @@ import httpx
 
 from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import HTMLResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
@@ -33,6 +34,7 @@ from src.storage.database import (
     init_db,
     record_edge_batch,
     save_crossing,
+    save_crossings_bulk,
 )
 from src.worker.detection_worker import DetectionWorker
 
@@ -73,8 +75,9 @@ def _is_gate_edge(gate_id: str, env: Any) -> bool:
 
 def _process_edge_vehicle_deltas(gate_id: str, new_in: dict[str, int], new_out: dict[str, int]) -> None:
     """
-    Memproses delta pertambahan kendaraan dari Edge Node secara inkremental.
-    Menyimpan perlintasan baru ke database SQLite dan mendaftarkannya ke Occupancy Manager (PKJI).
+    Memproses delta pertambahan kendaraan dari Edge Node secara inkremental & bulk.
+    Mencegah banjir duplikat & freeze event loop saat server baru restart dan menerima
+    counter kumulatif besar dari edge node yang sudah hidup berjam-jam/berhari-hari.
     """
     gid = gate_id.upper().replace("GERBANG_", "")
     if gid not in state.edge_nodes:
@@ -86,6 +89,37 @@ def _process_edge_vehicle_deltas(gate_id: str, new_in: dict[str, int], new_out: 
         ("out", new_out, "last_processed_out"),
     ]
 
+    # Hitung total lonjakan kumulatif untuk deteksi baseline saat server baru restart
+    total_delta = 0
+    for _, new_counts, last_key in directions:
+        last_counts = node.setdefault(last_key, {"motor": 0, "mobil": 0, "bus": 0, "truck": 0})
+        for cls in ("motor", "mobil", "bus", "truck"):
+            try:
+                new_val = int(new_counts.get(cls, 0))
+            except (ValueError, TypeError):
+                new_val = 0
+            old_val = int(last_counts.get(cls, 0))
+            if new_val > old_val:
+                total_delta += (new_val - old_val)
+
+    is_initialized = bool(node.get("delta_initialized", False))
+    if (not is_initialized and total_delta > 100) or total_delta > 500:
+        for _, new_counts, last_key in directions:
+            last_counts = node.setdefault(last_key, {"motor": 0, "mobil": 0, "bus": 0, "truck": 0})
+            for cls in ("motor", "mobil", "bus", "truck"):
+                try:
+                    last_counts[cls] = int(new_counts.get(cls, 0))
+                except (ValueError, TypeError):
+                    last_counts[cls] = 0
+        node["delta_initialized"] = True
+        logger.warning(
+            "[DELTA BASELINE] Gate %s: lonjakan kumulatif %d unit dijadikan baseline (mencegah duplikasi/freeze; histori masuk via offline buffer replay).",
+            gid,
+            total_delta,
+        )
+        return
+
+    bulk_items: list[dict] = []
     for dir_name, new_counts, last_key in directions:
         last_counts = node.setdefault(last_key, {"motor": 0, "mobil": 0, "bus": 0, "truck": 0})
         for cls in ("motor", "mobil", "bus", "truck"):
@@ -104,13 +138,13 @@ def _process_edge_vehicle_deltas(gate_id: str, new_in: dict[str, int], new_out: 
             delta = new_val - old_val
             if delta > 0:
                 for _ in range(delta):
-                    save_crossing(
-                        gate_id=gid,
-                        direction=dir_name,
-                        class_name=cls,
-                        confidence=0.88,
-                        track_id=None,
-                    )
+                    bulk_items.append({
+                        "gate_id": gid,
+                        "direction": dir_name,
+                        "class_name": cls,
+                        "confidence": 0.88,
+                        "track_id": None,
+                    })
                     if dir_name == "in":
                         direction_flow = "menanjak" if gid == "A" else "menurun"
                         state.occupancy_manager.register_entry(cls, gate=gid, direction=direction_flow)
@@ -119,6 +153,10 @@ def _process_edge_vehicle_deltas(gate_id: str, new_in: dict[str, int], new_out: 
                         state.occupancy_manager.register_exit(cls, gate=gid, direction=direction_flow)
 
                 last_counts[cls] = new_val
+
+    if bulk_items:
+        save_crossings_bulk(bulk_items)
+    node["delta_initialized"] = True
 
 
 @asynccontextmanager
@@ -158,57 +196,57 @@ async def lifespan(app: FastAPI):
 
     async def periodic_broadcast():
         while True:
-            snap = _build_current_snapshot()
+            snap = await asyncio.to_thread(_build_current_snapshot)
             await state.broadcaster.broadcast(snap)
             await asyncio.sleep(1)
 
     async def poll_configured_edge_nodes():
         """Poll aktif ke /api/status pada GATE_*_EDGE_URL sebagai failover jika heartbeat inbound terblokir firewall."""
         timeout = httpx.Timeout(connect=2.0, read=3.0, write=2.0, pool=2.0)
-        while True:
-            try:
-                _, cur_env = get_settings()
-                now = time.time()
-                for gid in ("A", "B"):
-                    configured_url = getattr(cur_env, f"gate_{gid.lower()}_edge_url", "").strip()
-                    if not configured_url:
-                        continue
-                    node = state.edge_nodes.get(gid)
-                    if node is None:
-                        continue
-                    # Jika heartbeat langsung dari RPi baru saja masuk (<12 dtk), tidak perlu polling ganda
-                    last_hb = node.get("last_heartbeat") or 0.0
-                    if (now - last_hb) <= 12.0:
-                        continue
-                    try:
-                        status_url = f"{configured_url.rstrip('/')}/api/status"
-                        async with httpx.AsyncClient(timeout=timeout) as client:
+        async with httpx.AsyncClient(timeout=timeout) as client:
+            while True:
+                try:
+                    _, cur_env = get_settings()
+                    now = time.time()
+                    for gid in ("A", "B"):
+                        configured_url = getattr(cur_env, f"gate_{gid.lower()}_edge_url", "").strip()
+                        if not configured_url:
+                            continue
+                        node = state.edge_nodes.get(gid)
+                        if node is None:
+                            continue
+                        # Jika heartbeat langsung dari RPi baru saja masuk (<12 dtk), tidak perlu polling ganda
+                        last_hb = node.get("last_heartbeat") or 0.0
+                        if (now - last_hb) <= 12.0:
+                            continue
+                        try:
+                            status_url = f"{configured_url.rstrip('/')}/api/status"
                             resp = await client.get(status_url)
-                        if resp.status_code == 200:
-                            remote = resp.json()
-                            in_dict = remote.get("counts_in") if isinstance(remote.get("counts_in"), dict) else {}
-                            out_dict = remote.get("counts_out") if isinstance(remote.get("counts_out"), dict) else {}
-                            clean_in = {c: int(in_dict.get(c, 0)) for c in ("motor", "mobil", "bus", "truck")}
-                            clean_out = {c: int(out_dict.get(c, 0)) for c in ("motor", "mobil", "bus", "truck")}
-                            _process_edge_vehicle_deltas(gid, clean_in, clean_out)
-                            parsed = urlparse(configured_url)
-                            node.update({
-                                "status": "online",
-                                "last_seen": time.time(),
-                                "backend": remote.get("backend") or node.get("backend") or "Hailo-8L",
-                                "fps": round(float(remote.get("fps", 0.0)), 1),
-                                "camera_connected": remote.get("camera_connected"),
-                                "buffer_count": int(remote.get("buffer_count", 0)),
-                                "counts": {"in": sum(clean_in.values()), "out": sum(clean_out.values())},
-                                "counts_in": clean_in,
-                                "counts_out": clean_out,
-                                "ip": parsed.hostname or node.get("ip"),
-                            })
-                    except Exception:
-                        pass
-            except Exception as exc:
-                logger.debug("Edge status poller error: %s", exc)
-            await asyncio.sleep(3)
+                            if resp.status_code == 200:
+                                remote = resp.json()
+                                in_dict = remote.get("counts_in") if isinstance(remote.get("counts_in"), dict) else {}
+                                out_dict = remote.get("counts_out") if isinstance(remote.get("counts_out"), dict) else {}
+                                clean_in = {c: int(in_dict.get(c, 0)) for c in ("motor", "mobil", "bus", "truck")}
+                                clean_out = {c: int(out_dict.get(c, 0)) for c in ("motor", "mobil", "bus", "truck")}
+                                await asyncio.to_thread(_process_edge_vehicle_deltas, gid, clean_in, clean_out)
+                                parsed = urlparse(configured_url)
+                                node.update({
+                                    "status": "online",
+                                    "last_seen": time.time(),
+                                    "backend": remote.get("backend") or node.get("backend") or "Hailo-8L",
+                                    "fps": round(float(remote.get("fps", 0.0)), 1),
+                                    "camera_connected": remote.get("camera_connected"),
+                                    "buffer_count": int(remote.get("buffer_count", 0)),
+                                    "counts": {"in": sum(clean_in.values()), "out": sum(clean_out.values())},
+                                    "counts_in": clean_in,
+                                    "counts_out": clean_out,
+                                    "ip": parsed.hostname or node.get("ip"),
+                                })
+                        except Exception:
+                            pass
+                except Exception as exc:
+                    logger.debug("Edge status poller error: %s", exc)
+                await asyncio.sleep(3)
 
     task = asyncio.create_task(periodic_broadcast())
     edge_poll_task = asyncio.create_task(poll_configured_edge_nodes())
@@ -231,6 +269,22 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
+class SmartGZipMiddleware:
+    """Mengompresi aset web & JSON dengan GZip namun melewati live MJPEG stream agar zero-buffering."""
+
+    def __init__(self, app, minimum_size: int = 1000, compresslevel: int = 6):
+        self.app = app
+        self._gzip = GZipMiddleware(app, minimum_size=minimum_size, compresslevel=compresslevel)
+
+    async def __call__(self, scope, receive, send):
+        if scope.get("type") == "http":
+            path = scope.get("path", "")
+            if path.startswith("/api/stream/") or path.startswith("/api/dev/stream/"):
+                await self.app(scope, receive, send)
+                return
+        await self._gzip(scope, receive, send)
+
+
 raw_cfg, _ = get_settings()
 app.add_middleware(
     CORSMiddleware,
@@ -239,6 +293,7 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+app.add_middleware(SmartGZipMiddleware, minimum_size=1000, compresslevel=6)
 
 app.include_router(dev_router)
 
@@ -428,8 +483,8 @@ async def _mjpeg_generator(gate_id: str):
         await asyncio.sleep(interval)
 
 
-async def _proxy_edge_stream(gate_id: str, endpoint: str = "/stream"):
-    """Proxy streaming MJPEG langsung dari unit Edge Node (Raspberry Pi 5)."""
+async def _raw_edge_upstream(gate_id: str, endpoint: str = "/stream"):
+    """Koneksi tunggal upstream MJPEG langsung dari unit Edge Node (Raspberry Pi 5)."""
     gate_id = gate_id.upper()
     _, env = get_settings()
     stream_timeout = httpx.Timeout(connect=5.0, read=15.0, write=5.0, pool=5.0)
@@ -452,7 +507,6 @@ async def _proxy_edge_stream(gate_id: str, endpoint: str = "/stream"):
                         if resp.status_code == 200:
                             async for chunk in resp.aiter_bytes(chunk_size=65536):
                                 yield chunk
-                                # Keep-alive node status selama frame berhasil diterima
                                 state.edge_nodes[gate_id]["last_seen"] = time.time()
                                 state.edge_nodes[gate_id]["status"] = "online"
                         elif resp.status_code == 404 and clean_ep != "/stream":
@@ -466,6 +520,82 @@ async def _proxy_edge_stream(gate_id: str, endpoint: str = "/stream"):
                 logger.warning("Proxy stream Edge Gerbang %s (%s) terputus: %s", gate_id, edge_ip, exc)
 
         await asyncio.sleep(0.5)
+
+
+class EdgeStreamFanout:
+    """
+    Broadcaster MJPEG 1-ke-N di Server Pusat:
+    1 koneksi upstream ke Raspberry Pi di-fan-out (zero re-encode) ke seluruh browser penonton.
+    Hemat kuota 4G & CPU Pi saat banyak viewer membuka dashboard bersamaan.
+    """
+
+    def __init__(self, upstream_factory=None, queue_size: int = 8):
+        self._upstream_factory = upstream_factory or _raw_edge_upstream
+        self._queue_size = max(2, int(queue_size))
+        self._subscribers: dict[tuple[str, str], set[asyncio.Queue[bytes | None]]] = {}
+        self._tasks: dict[tuple[str, str], asyncio.Task] = {}
+
+    async def _pump(self, key: tuple[str, str]) -> None:
+        gate_id, endpoint = key
+        try:
+            async for chunk in self._upstream_factory(gate_id, endpoint):
+                subs = list(self._subscribers.get(key, ()))
+                if not subs:
+                    break
+                for q in subs:
+                    if q.full():
+                        try:
+                            q.get_nowait()
+                        except asyncio.QueueEmpty:
+                            pass
+                    try:
+                        q.put_nowait(chunk)
+                    except asyncio.QueueFull:
+                        pass
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.debug("Fan-out stream %s berakhir: %s", key, exc)
+        finally:
+            for q in list(self._subscribers.get(key, ())):
+                try:
+                    q.put_nowait(None)
+                except asyncio.QueueFull:
+                    pass
+            self._tasks.pop(key, None)
+
+    async def subscribe(self, gate_id: str, endpoint: str = "/stream"):
+        key = (gate_id.upper(), endpoint if endpoint.startswith("/") else f"/{endpoint}")
+        q: asyncio.Queue[bytes | None] = asyncio.Queue(maxsize=self._queue_size)
+        subs = self._subscribers.setdefault(key, set())
+        subs.add(q)
+
+        task = self._tasks.get(key)
+        if task is None or task.done():
+            self._tasks[key] = asyncio.create_task(self._pump(key))
+
+        try:
+            while True:
+                chunk = await q.get()
+                if chunk is None:
+                    break
+                yield chunk
+        finally:
+            subs.discard(q)
+            if not subs:
+                self._subscribers.pop(key, None)
+                t = self._tasks.pop(key, None)
+                if t is not None and not t.done():
+                    t.cancel()
+
+
+_edge_stream_fanout = EdgeStreamFanout()
+
+
+async def _proxy_edge_stream(gate_id: str, endpoint: str = "/stream"):
+    """Proxy streaming MJPEG fan-out dari Edge Node (1 koneksi Pi untuk banyak viewer)."""
+    async for chunk in _edge_stream_fanout.subscribe(gate_id, endpoint):
+        yield chunk
 
 
 @app.get("/api/stream/{gate_id}")
@@ -607,25 +737,25 @@ async def terima_lapor_lalin(payload: PayloadGerbang, request: Request):
 
     saved_count = 0
     is_duplicate = False
-    if has_edge_batch(batch_id):
+    if await asyncio.to_thread(has_edge_batch, batch_id):
         is_duplicate = True
         logger.info("[LAPOR-LALIN DUPLICATE SKIP] batch_id=%s sudah diproses sebelumnya.", batch_id)
     elif is_offline_replay:
         # Hanya daftarkan ke occupancy live jika kejadian masih dalam 2 jam terakhir
         update_live_occupancy = event_age_sec <= 7200.0
+        bulk_items: list[dict] = []
         if payload.counts_in or payload.counts_out:
             for d_name, d_map in (("in", payload.counts_in or {}), ("out", payload.counts_out or {})):
                 for c_name in ("motor", "mobil", "bus", "truck"):
                     count_val = int(d_map.get(c_name, 0) or 0)
                     for _ in range(max(0, count_val)):
-                        save_crossing(
-                            gate_id=gid,
-                            direction=d_name,
-                            class_name=c_name,
-                            confidence=0.90,
-                            timestamp=event_ts,
-                        )
-                        saved_count += 1
+                        bulk_items.append({
+                            "gate_id": gid,
+                            "direction": d_name,
+                            "class_name": c_name,
+                            "confidence": 0.90,
+                            "timestamp": event_ts,
+                        })
                         if update_live_occupancy:
                             if d_name == "in":
                                 state.occupancy_manager.register_entry(c_name, gate=gid, direction="menanjak" if gid == "A" else "menurun")
@@ -637,22 +767,23 @@ async def terima_lapor_lalin(payload: PayloadGerbang, request: Request):
             for c_name, count_val in classes_data:
                 if count_val > 0:
                     for _ in range(count_val):
-                        save_crossing(
-                            gate_id=gid,
-                            direction=dir_str,
-                            class_name=c_name,
-                            confidence=0.90,
-                            timestamp=event_ts,
-                        )
-                        saved_count += 1
+                        bulk_items.append({
+                            "gate_id": gid,
+                            "direction": dir_str,
+                            "class_name": c_name,
+                            "confidence": 0.90,
+                            "timestamp": event_ts,
+                        })
                         if update_live_occupancy:
                             if dir_str == "in":
                                 state.occupancy_manager.register_entry(c_name, gate=gid, direction="menanjak" if gid == "A" else "menurun")
                             else:
                                 state.occupancy_manager.register_exit(c_name, gate=gid, direction="menurun" if gid == "A" else "menanjak")
-        record_edge_batch(batch_id=batch_id, gate_id=gid, event_timestamp=payload.timestamp)
+        if bulk_items:
+            saved_count = await asyncio.to_thread(save_crossings_bulk, bulk_items)
+        await asyncio.to_thread(record_edge_batch, batch_id, gid, payload.timestamp)
     else:
-        record_edge_batch(batch_id=batch_id, gate_id=gid, event_timestamp=payload.timestamp)
+        await asyncio.to_thread(record_edge_batch, batch_id, gid, payload.timestamp)
 
     logger.info(
         "[LAPOR-LALIN INGEST] %s (%s) -> Q=%.1f smp/jam, C=%.1f, DS=%.3f, Status=%s, replay=%s, saved=%d, dup=%s",
@@ -741,8 +872,8 @@ async def edge_heartbeat(payload: EdgeHeartbeatPayload, request: Request):
         int(payload.total_out) if not isinstance(payload.total_out, dict) else 0
     )
 
-    # Jalankan delta processing untuk mencatat kendaraan baru secara realtime
-    _process_edge_vehicle_deltas(gid, clean_in, clean_out)
+    # Jalankan delta processing di threadpool agar tidak memblokir event loop FastAPI
+    await asyncio.to_thread(_process_edge_vehicle_deltas, gid, clean_in, clean_out)
     if gid == "B":
         state.occupancy_manager.set_dual_gate_mode(True)
 

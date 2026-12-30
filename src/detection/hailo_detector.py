@@ -56,6 +56,7 @@ class HailoDetector(BaseDetector):
         self._configured_infer_model: Any = None
         self._activation: Any = None
         self._infer_pipeline: Any = None
+        self._input_vstream_name: str | None = None
 
     def load(self) -> bool:
         """Memuat runtime Hailo-8L dan file biner HEF."""
@@ -158,6 +159,7 @@ class HailoDetector(BaseDetector):
             self._output_vstream_params = OutputVStreamParams.make(
                 self._network_group, format_type=FormatType.FLOAT32
             )
+            self._input_vstream_name = self._hef.get_input_vstream_infos()[0].name
 
             self._loaded = True
             self.init_error = None
@@ -248,7 +250,8 @@ class HailoDetector(BaseDetector):
                 )
                 self._infer_pipeline.__enter__()
 
-            input_data = {self._hef.get_input_vstream_infos()[0].name: input_frame}
+            input_name = self._input_vstream_name or self._hef.get_input_vstream_infos()[0].name
+            input_data = {input_name: input_frame}
             raw_outputs = self._infer_pipeline.infer(input_data)
 
             # Post-processing output Hailo YOLOv8

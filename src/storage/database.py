@@ -138,6 +138,68 @@ def record_edge_batch(batch_id: str, gate_id: str, event_timestamp: str | None =
         session.close()
 
 
+def save_crossings_bulk(
+    items: list[dict],
+) -> int:
+    """
+    Menyimpan banyak event crossing dalam satu transaksi SQLite atomik (jauh lebih cepat
+    dan tidak memblokir event loop saat replay offline buffer atau lonjakan batch).
+    Setiap item: {gate_id, direction, class_name, confidence, track_id?, timestamp?}
+    """
+    if not items:
+        return 0
+    now_dt = datetime.now()
+    today_str = now_dt.strftime("%Y-%m-%d")
+    records: list[VehicleCrossing] = []
+    today_updates: list[tuple[str, str]] = []
+
+    for it in items:
+        event_ts = it.get("timestamp") or now_dt
+        records.append(
+            VehicleCrossing(
+                gate_id=it["gate_id"],
+                direction=it["direction"],
+                class_name=it["class_name"],
+                confidence=float(it.get("confidence", 0.90)),
+                track_id=it.get("track_id"),
+                timestamp=event_ts,
+            )
+        )
+        if event_ts.strftime("%Y-%m-%d") == today_str:
+            today_updates.append((it["direction"], it["class_name"]))
+
+    session = get_session()
+    try:
+        session.add_all(records)
+        session.commit()
+    except Exception:
+        session.rollback()
+        raise
+    finally:
+        session.close()
+
+    if today_updates:
+        global _today_cache, _today_cache_date
+        with _cache_lock:
+            if _today_cache is not None and _today_cache_date == today_str:
+                for direction, class_name in today_updates:
+                    target = _today_cache["in"] if direction == "in" else _today_cache["out"]
+                    if class_name in target:
+                        target[class_name] += 1
+                        _today_cache["by_class"][class_name] = (
+                            _today_cache["in"][class_name] + _today_cache["out"][class_name]
+                        )
+                        if direction == "in":
+                            _today_cache["total_in"] += 1
+                        else:
+                            _today_cache["total_out"] += 1
+            else:
+                _today_cache = None
+                _today_cache_date = None
+
+    return len(records)
+
+
 def save_crossing(
     gate_id: str,
     direction: str,

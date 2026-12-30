@@ -552,6 +552,7 @@ class SitinjauEdgeRunner:
             interval_sec=ds_interval,
             max_mb=ds_max_mb,
             capture_hard_examples=ds_hard,
+            async_write=True,
         )
 
         # Komponen Sinkronisasi Edge & Offline Buffer
@@ -750,6 +751,87 @@ class SitinjauEdgeRunner:
 
         return detections, stable_tracks
 
+    def _render_and_publish_frame(
+        self,
+        frame: np.ndarray,
+        tracks: list,
+        detections: list[dict],
+    ) -> np.ndarray | None:
+        """Render anotasi secara on-demand & encode MJPEG hanya untuk stream yang memiliki viewer."""
+        want_clean = self.stream_holder.has_viewer("clean") if self.stream_holder else False
+        want_dev = self.stream_holder.has_viewer("dev") if self.stream_holder else False
+        need_annotated = want_dev or self.preview
+
+        annotated: np.ndarray | None = None
+        if need_annotated:
+            annotated = annotate_frame(
+                frame=frame,
+                line=self.gate_cfg.counting_line,
+                tracks=tracks,
+                detections=detections,
+                gate_id=self.gate_id,
+                inference_fps=self.fps_meter,
+                counts_in=self.counter.state.total_in,
+                counts_out=self.counter.state.total_out,
+                lane_divider=self.gate_cfg.lane_divider,
+                inbound_side=self.gate_cfg.inbound_side,
+                draw_lines=False,
+            )
+
+        if self.stream_holder:
+            now_enc = time.monotonic()
+            need_snapshot_fallback = (
+                not want_clean
+                and not want_dev
+                and (now_enc - getattr(self, "_last_snapshot_encode_ts", 0.0)) >= 1.0
+            )
+
+            sh, sw = frame.shape[:2]
+            max_w = 960
+            jpeg_params = [int(cv2.IMWRITE_JPEG_QUALITY), self.stream_jpeg_quality]
+
+            clean_payload: bytes | None = None
+            if want_clean or need_snapshot_fallback:
+                clean_frame = frame
+                if sw > max_w:
+                    scale = max_w / sw
+                    clean_frame = cv2.resize(
+                        clean_frame, (max_w, int(sh * scale)), interpolation=cv2.INTER_LINEAR
+                    )
+                ret_clean, clean_bytes = cv2.imencode(".jpg", clean_frame, jpeg_params)
+                if ret_clean:
+                    clean_payload = clean_bytes.tobytes()
+                    if need_snapshot_fallback:
+                        self._last_snapshot_encode_ts = now_enc
+
+            dev_payload: bytes | None = None
+            if want_dev and annotated is not None:
+                stream_frame = annotated
+                if sw > max_w:
+                    scale = max_w / sw
+                    stream_frame = cv2.resize(
+                        stream_frame, (max_w, int(sh * scale)), interpolation=cv2.INTER_LINEAR
+                    )
+                ret_enc, dev_bytes = cv2.imencode(".jpg", stream_frame, jpeg_params)
+                if ret_enc:
+                    dev_payload = dev_bytes.tobytes()
+
+            self.stream_holder.update(
+                annotated_jpeg=dev_payload,
+                metadata={
+                    "gate": self.gate_id,
+                    "backend": getattr(self.detector, "active_backend", self.backend),
+                    "fps": round(self.fps_meter, 1),
+                    "camera_connected": True,
+                    "counts_in": self.counter.state.total_in,
+                    "counts_out": self.counter.state.total_out,
+                    "buffer_count": self.buffer.count(),
+                },
+                clean_jpeg=clean_payload,
+            )
+
+        return annotated
+
     def _run_loop(self) -> None:
         base_reconnect_delay = 3.0
         reconnect_delay = base_reconnect_delay
@@ -799,76 +881,10 @@ class SitinjauEdgeRunner:
                     self._dispatch_interval_report()
                     self.last_sync_time = now
 
-                # 6. Visualisasi & Web Stream MJPEG
+                # 6. Visualisasi & Web Stream MJPEG (on-demand agar hemat CPU & stream tetap mulus)
                 if self.stream_holder or self.preview:
-                    annotated = annotate_frame(
-                        frame=frame,
-                        line=self.gate_cfg.counting_line,
-                        tracks=tracks,
-                        detections=detections,
-                        gate_id=self.gate_id,
-                        inference_fps=self.fps_meter,
-                        counts_in=self.counter.state.total_in,
-                        counts_out=self.counter.state.total_out,
-                        lane_divider=self.gate_cfg.lane_divider,
-                        inbound_side=self.gate_cfg.inbound_side,
-                        draw_lines=False,
-                    )
-                    if self.stream_holder:
-                        # Encode JPEG secara on-demand: hemat CPU & cegah stutter saat hanya 1 halaman aktif
-                        want_clean = self.stream_holder.has_viewer("clean")
-                        want_dev = self.stream_holder.has_viewer("dev")
-                        now_enc = time.monotonic()
-                        need_snapshot_fallback = (
-                            not want_clean
-                            and not want_dev
-                            and (now_enc - getattr(self, "_last_snapshot_encode_ts", 0.0)) >= 1.0
-                        )
-
-                        sh, sw = frame.shape[:2]
-                        max_w = 960
-                        jpeg_params = [int(cv2.IMWRITE_JPEG_QUALITY), self.stream_jpeg_quality]
-
-                        clean_payload: bytes | None = None
-                        if want_clean or need_snapshot_fallback:
-                            clean_frame = frame
-                            if sw > max_w:
-                                scale = max_w / sw
-                                clean_frame = cv2.resize(
-                                    clean_frame, (max_w, int(sh * scale)), interpolation=cv2.INTER_LINEAR
-                                )
-                            ret_clean, clean_bytes = cv2.imencode(".jpg", clean_frame, jpeg_params)
-                            if ret_clean:
-                                clean_payload = clean_bytes.tobytes()
-                                if need_snapshot_fallback:
-                                    self._last_snapshot_encode_ts = now_enc
-
-                        dev_payload: bytes | None = None
-                        if want_dev:
-                            stream_frame = annotated
-                            if sw > max_w:
-                                scale = max_w / sw
-                                stream_frame = cv2.resize(
-                                    stream_frame, (max_w, int(sh * scale)), interpolation=cv2.INTER_LINEAR
-                                )
-                            ret_enc, dev_bytes = cv2.imencode(".jpg", stream_frame, jpeg_params)
-                            if ret_enc:
-                                dev_payload = dev_bytes.tobytes()
-
-                        self.stream_holder.update(
-                            annotated_jpeg=dev_payload,
-                            metadata={
-                                "gate": self.gate_id,
-                                "backend": getattr(self.detector, "active_backend", self.backend),
-                                "fps": round(self.fps_meter, 1),
-                                "camera_connected": True,
-                                "counts_in": self.counter.state.total_in,
-                                "counts_out": self.counter.state.total_out,
-                                "buffer_count": self.buffer.count(),
-                            },
-                            clean_jpeg=clean_payload,
-                        )
-                    if self.preview:
+                    annotated = self._render_and_publish_frame(frame, tracks=tracks, detections=detections)
+                    if self.preview and annotated is not None:
                         cv2.imshow("Sitinjau Laut - Edge Preview", annotated)
                         if cv2.waitKey(1) & 0xFF == ord("q"):
                             self.running = False
@@ -883,6 +899,7 @@ class SitinjauEdgeRunner:
 
         # Kirim sisa akumulasi sebelum keluar
         self._dispatch_interval_report()
+        self.dataset_capture.close()
         if hasattr(self.detector, "close"):
             self.detector.close()
         logger.info("Node Edge berhenti dengan aman.")

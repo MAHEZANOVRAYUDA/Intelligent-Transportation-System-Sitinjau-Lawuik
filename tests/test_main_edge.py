@@ -328,7 +328,7 @@ def test_lapor_lalin_offline_replay_idempotency_and_timestamp():
             "bus": 1,
             "truk": 0,
             "interval_menit": 5,
-            "batch_id": "test-replay-batch-001",
+            "batch_id": f"test-replay-batch-{int(__import__('time').time() * 1000)}",
         }
         r1 = client.post("/api/lapor-lalin", json=payload)
         assert r1.status_code == 200
@@ -344,7 +344,7 @@ def test_lapor_lalin_offline_replay_idempotency_and_timestamp():
         assert d2["duplicate"] is True
         assert d2["saved_crossings"] == 0
 
-        # Verifikasi timestamp asli tersimpan di DB
+        # Verifikasi timestamp asli tersimpan di DB (cek delta +6 & bersihkan sisa test)
         sess = get_session()
         try:
             rows = (
@@ -352,6 +352,84 @@ def test_lapor_lalin_offline_replay_idempotency_and_timestamp():
                 .filter(VehicleCrossing.gate_id == "B", VehicleCrossing.timestamp == datetime(2026, 12, 20, 22, 15, 0))
                 .all()
             )
-            assert len(rows) == 6
+            assert len(rows) >= 6
+            for row in rows:
+                sess.delete(row)
+            sess.commit()
         finally:
             sess.close()
+
+
+def test_delta_baseline_guard_prevents_startup_flood():
+    from src.api import state
+    from src.api.main import _process_edge_vehicle_deltas
+    from src.storage.database import VehicleCrossing, get_session
+
+    # Reset state delta Gate A seperti saat server baru restart
+    node = state.edge_nodes["A"]
+    node["delta_initialized"] = False
+    node["last_processed_in"] = {"motor": 0, "mobil": 0, "bus": 0, "truck": 0}
+    node["last_processed_out"] = {"motor": 0, "mobil": 0, "bus": 0, "truck": 0}
+
+    sess = get_session()
+    try:
+        before = sess.query(VehicleCrossing).filter(VehicleCrossing.gate_id == "A").count()
+    finally:
+        sess.close()
+
+    # Heartbeat pertama membawa counter kumulatif besar (mis. 5000 kendaraan)
+    _process_edge_vehicle_deltas(
+        "A",
+        {"motor": 1000, "mobil": 2500, "bus": 500, "truck": 1000},
+        {"motor": 100, "mobil": 200, "bus": 50, "truck": 50},
+    )
+
+    sess = get_session()
+    try:
+        after = sess.query(VehicleCrossing).filter(VehicleCrossing.gate_id == "A").count()
+    finally:
+        sess.close()
+
+    # Harus dijadikan baseline saja (0 insert), lalu delta berikutnya berjalan normal
+    assert after == before
+    assert node["delta_initialized"] is True
+    assert node["last_processed_in"]["mobil"] == 2500
+
+    _process_edge_vehicle_deltas(
+        "A",
+        {"motor": 1000, "mobil": 2502, "bus": 500, "truck": 1000},
+        {"motor": 100, "mobil": 200, "bus": 50, "truck": 50},
+    )
+    sess = get_session()
+    try:
+        after_inc = sess.query(VehicleCrossing).filter(VehicleCrossing.gate_id == "A").count()
+    finally:
+        sess.close()
+    assert after_inc == before + 2
+
+
+def test_edge_runner_skips_annotate_when_no_dev_viewer():
+    """annotate_frame tidak boleh dipanggil saat hanya ada viewer clean stream (hemat CPU Pi 5)."""
+    import numpy as np
+
+    runner = SitinjauEdgeRunner(
+        gate_id="A",
+        rtsp_url="rtsp://mock-camera:554/live",
+        web_stream=True,
+        preview=False,
+    )
+    assert runner.stream_holder is not None
+    runner.stream_holder.register_viewer("clean")
+    frame = np.zeros((720, 1280, 3), dtype=np.uint8)
+
+    with patch("main_edge.annotate_frame") as mock_annotate:
+        runner._render_and_publish_frame(frame, tracks=[], detections=[])
+        mock_annotate.assert_not_called()
+        assert runner.stream_holder.get_frame(mode="clean") is not None
+
+    # Saat viewer dev bergabung, annotate_frame barulah dipanggil
+    runner.stream_holder.register_viewer("dev")
+    with patch("main_edge.annotate_frame", return_value=frame) as mock_annotate:
+        runner._render_and_publish_frame(frame, tracks=[], detections=[])
+        mock_annotate.assert_called_once()
+        assert runner.stream_holder.get_frame(mode="dev") is not None

@@ -97,8 +97,30 @@ def test_dataset_capture_enforces_disk_quota_fifo(tmp_path: Path):
     mgr.enforce_quota()
     remaining = sorted(tmp_path.rglob("*.jpg"))
     total_bytes = sum(f.stat().st_size for f in remaining)
-
     assert 1 <= len(remaining) < len(saved_paths)
     assert total_bytes <= int(0.25 * 1024 * 1024)
     # File paling baru harus dipertahankan
     assert saved_paths[-1] in remaining
+
+
+def test_dataset_capture_async_write_non_blocking(tmp_path: Path):
+    """Mode async_write=True harus menulis foto di background thread tanpa memblokir loop video."""
+    mgr = DatasetCaptureManager(
+        output_dir=tmp_path,
+        gate_id="A",
+        interval_sec=1.0,
+        max_mb=50.0,
+        jpeg_quality=85,
+        async_write=True,
+    )
+    try:
+        frame = _make_dummy_frame(320, 180)
+        p = mgr.maybe_capture(frame, now=3000.0)
+        assert p is not None
+        # Tunggu background writer menyelesaikan penulisan file
+        mgr.flush(timeout=3.0)
+        saved_files = list(tmp_path.rglob("*.jpg"))
+        assert len(saved_files) == 1
+        assert saved_files[0].stat().st_size > 0
+    finally:
+        mgr.close()
